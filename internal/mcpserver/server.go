@@ -2,7 +2,6 @@ package mcpserver
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"time"
@@ -14,16 +13,45 @@ import (
 	"github.com/totoland/sqlmcp/internal/store"
 )
 
+// ToolDoc describes one MCP tool; the same text is used for registration and for the UI's MCP settings page.
+type ToolDoc struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+}
+
+var toolDocs = []ToolDoc{
+	{"list_connections", "List saved database connections (passwords omitted)."},
+	{"list_tables", "List tables/views for a connection (Redis: key namespaces per db; OpenSearch: indices and aliases)."},
+	{"describe_table", "Describe columns of a table (OpenSearch: mapping fields; Redis: the fixed key/type/ttl/length/value columns)."},
+	{"execute_sql", "Execute a query. SQL for SQL databases; Redis commands (one per line) for Redis; a REST request (GET /_cat/indices, POST /idx/_search {json}) or SQL for OpenSearch. Read-only by default. Writes require allow_write=true AND a non-readOnly connection."},
+	{"query_history", "Recent SQL history from UI and MCP."},
+	{"list_migrations", "Schema-change (DDL) scripts captured for a connection, Flyway-style, in version order."},
+}
+
+// Tools returns the documented tool list in registration order.
+func Tools() []ToolDoc { return append([]ToolDoc(nil), toolDocs...) }
+
+func desc(name string) string {
+	for _, t := range toolDocs {
+		if t.Name == name {
+			return t.Description
+		}
+	}
+	return ""
+}
+
+const Version = "1.0.0"
+
 func New(st *store.Store) *server.MCPServer {
 	s := server.NewMCPServer(
 		"sqlmcp",
-		"1.0.0",
+		Version,
 		server.WithToolCapabilities(true),
 		server.WithInstructions("SQL client MCP. Default is read-only. Use allowWrite=true only when the connection is not marked read-only."),
 	)
 
 	s.AddTool(mcp.NewTool("list_connections",
-		mcp.WithDescription("List saved database connections (passwords omitted)."),
+		mcp.WithDescription(desc("list_connections")),
 	), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		items, err := st.ListConnections()
 		if err != nil {
@@ -37,21 +65,21 @@ func New(st *store.Store) *server.MCPServer {
 	})
 
 	s.AddTool(mcp.NewTool("list_tables",
-		mcp.WithDescription("List tables/views for a connection."),
+		mcp.WithDescription(desc("list_tables")),
 		mcp.WithString("connection_id", mcp.Required(), mcp.Description("Saved connection id")),
 	), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		id, err := req.RequireString("connection_id")
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
-		c, db, err := open(st, id)
+		_, src, err := open(st, id)
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
-		defer db.Close()
+		defer src.Close()
 		ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		defer cancel()
-		tables, err := engine.ListTables(ctx, db, c.Driver)
+		tables, err := src.ListTables(ctx)
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
@@ -59,7 +87,7 @@ func New(st *store.Store) *server.MCPServer {
 	})
 
 	s.AddTool(mcp.NewTool("describe_table",
-		mcp.WithDescription("Describe columns of a table."),
+		mcp.WithDescription(desc("describe_table")),
 		mcp.WithString("connection_id", mcp.Required(), mcp.Description("Saved connection id")),
 		mcp.WithString("table", mcp.Required(), mcp.Description("Table name")),
 		mcp.WithString("schema", mcp.Description("Optional schema")),
@@ -73,14 +101,14 @@ func New(st *store.Store) *server.MCPServer {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
 		schema := req.GetString("schema", "")
-		c, db, err := open(st, id)
+		_, src, err := open(st, id)
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
-		defer db.Close()
+		defer src.Close()
 		ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		defer cancel()
-		cols, err := engine.DescribeTable(ctx, db, c.Driver, schema, table)
+		cols, err := src.DescribeTable(ctx, schema, table)
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
@@ -88,7 +116,7 @@ func New(st *store.Store) *server.MCPServer {
 	})
 
 	s.AddTool(mcp.NewTool("execute_sql",
-		mcp.WithDescription("Execute SQL. Read-only by default. Write SQL requires allow_write=true AND a non-readOnly connection."),
+		mcp.WithDescription(desc("execute_sql")),
 		mcp.WithString("connection_id", mcp.Required(), mcp.Description("Saved connection id")),
 		mcp.WithString("sql", mcp.Required(), mcp.Description("SQL statement")),
 		mcp.WithBoolean("allow_write", mcp.Description("Allow INSERT/UPDATE/DELETE/DDL")),
@@ -104,16 +132,16 @@ func New(st *store.Store) *server.MCPServer {
 		}
 		allowWrite := req.GetBool("allow_write", false)
 		maxRows := int(req.GetFloat("max_rows", 200))
-		c, db, err := open(st, id)
+		c, src, err := open(st, id)
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
-		defer db.Close()
+		defer src.Close()
 		allow := allowWrite && !c.ReadOnly
 		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
 		start := time.Now()
-		res, qerr := engine.Execute(ctx, db, sqlText, maxRows, allow)
+		res, qerr := src.Execute(ctx, sqlText, maxRows, allow)
 		hist := store.HistoryEntry{
 			ConnectionID: id,
 			SQL:          sqlText,
@@ -128,6 +156,10 @@ func New(st *store.Store) *server.MCPServer {
 		}
 		if res.Mutating {
 			hist.RowCount = int(res.RowsAffected)
+			k := engine.KindOf(c.Driver)
+			if (k == engine.KindSQL || k == engine.KindOBKV) && engine.IsDDL(sqlText) && st.GetSetting("migrations.capture", "1") != "0" {
+				_, _ = st.AddMigration(store.Migration{ConnectionID: id, Description: engine.DDLDescription(sqlText), SQL: sqlText, Driver: c.Driver, Source: "mcp"})
+			}
 		} else {
 			hist.RowCount = res.RowCount
 		}
@@ -135,8 +167,23 @@ func New(st *store.Store) *server.MCPServer {
 		return textJSON(res)
 	})
 
+	s.AddTool(mcp.NewTool("list_migrations",
+		mcp.WithDescription(desc("list_migrations")),
+		mcp.WithString("connection_id", mcp.Required(), mcp.Description("Saved connection id")),
+	), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		id, err := req.RequireString("connection_id")
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+		items, err := st.ListMigrations(id)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+		return textJSON(items)
+	})
+
 	s.AddTool(mcp.NewTool("query_history",
-		mcp.WithDescription("Recent SQL history from UI and MCP."),
+		mcp.WithDescription(desc("query_history")),
 	), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		items, err := st.ListHistory(50)
 		if err != nil {
@@ -152,13 +199,13 @@ func ServeStdio(st *store.Store) error {
 	return server.ServeStdio(New(st))
 }
 
-func open(st *store.Store, id string) (store.Connection, *sql.DB, error) {
+func open(st *store.Store, id string) (store.Connection, engine.Source, error) {
 	c, err := st.GetConnection(id)
 	if err != nil {
 		return store.Connection{}, nil, fmt.Errorf("connection not found: %w", err)
 	}
-	db, err := engine.Open(c)
-	return c, db, err
+	src, err := engine.OpenSource(c)
+	return c, src, err
 }
 
 func textJSON(v any) (*mcp.CallToolResult, error) {

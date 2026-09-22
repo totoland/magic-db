@@ -45,6 +45,8 @@ func main() {
 		log.Fatal(err)
 	}
 	srv := httpserver.New(st, web)
+	srv.DataDir = *dataDir
+	srv.DefaultDataDir = defaultDataDir()
 	fmt.Printf("sqlmcp UI  http://%s\n", *addr)
 	fmt.Printf("MCP stdio  sqlmcp --mcp\n")
 	log.Fatal(http.ListenAndServe(*addr, srv.Handler()))

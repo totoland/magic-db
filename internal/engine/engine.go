@@ -20,13 +20,13 @@ import (
 )
 
 type QueryResult struct {
-	Columns     []string         `json:"columns"`
-	Rows        []map[string]any `json:"rows"`
-	RowCount    int              `json:"rowCount"`
-	DurationMS  int64            `json:"durationMs"`
-	Statement   string           `json:"statement"`
-	Mutating    bool             `json:"mutating"`
-	RowsAffected int64           `json:"rowsAffected,omitempty"`
+	Columns      []string         `json:"columns"`
+	Rows         []map[string]any `json:"rows"`
+	RowCount     int              `json:"rowCount"`
+	DurationMS   int64            `json:"durationMs"`
+	Statement    string           `json:"statement"`
+	Mutating     bool             `json:"mutating"`
+	RowsAffected int64            `json:"rowsAffected,omitempty"`
 }
 
 type TableInfo struct {
@@ -159,10 +159,10 @@ func Execute(ctx context.Context, db *sql.DB, sqlText string, maxRows int, allow
 		return QueryResult{}, err
 	}
 	out := QueryResult{
-		Columns:    cols,
-		Rows:       []map[string]any{},
-		Statement:  firstKeyword(sqlText),
-		Mutating:   false,
+		Columns:   cols,
+		Rows:      []map[string]any{},
+		Statement: firstKeyword(sqlText),
+		Mutating:  false,
 	}
 	for rows.Next() {
 		if len(out.Rows) >= maxRows {
@@ -283,9 +283,19 @@ func DescribeTable(ctx context.Context, db *sql.DB, driver, schema, table string
 		     FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name=? ORDER BY ORDINAL_POSITION`
 		args = []any{table}
 	case "mssql":
-		q = `SELECT COLUMN_NAME, DATA_TYPE, IS_NULLABLE,
-		     CASE WHEN COLUMNPROPERTY(OBJECT_ID(TABLE_SCHEMA+'.'+TABLE_NAME), COLUMN_NAME, 'IsIdentity')=1 THEN 1 ELSE 0 END
-		     FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? ORDER BY ORDINAL_POSITION`
+		// go-mssqldb only understands @pN placeholders, never '?'.
+		q = `SELECT c.COLUMN_NAME, c.DATA_TYPE, c.IS_NULLABLE,
+		     CASE WHEN k.COLUMN_NAME IS NULL THEN 0 ELSE 1 END
+		     FROM INFORMATION_SCHEMA.COLUMNS c
+		     LEFT JOIN (
+		       SELECT ku.TABLE_SCHEMA, ku.TABLE_NAME, ku.COLUMN_NAME
+		       FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS tc
+		       JOIN INFORMATION_SCHEMA.KEY_COLUMN_USAGE ku
+		         ON ku.CONSTRAINT_NAME = tc.CONSTRAINT_NAME AND ku.TABLE_SCHEMA = tc.TABLE_SCHEMA AND ku.TABLE_NAME = tc.TABLE_NAME
+		       WHERE tc.CONSTRAINT_TYPE = 'PRIMARY KEY'
+		     ) k ON k.TABLE_SCHEMA = c.TABLE_SCHEMA AND k.TABLE_NAME = c.TABLE_NAME AND k.COLUMN_NAME = c.COLUMN_NAME
+		     WHERE c.TABLE_SCHEMA = @p1 AND c.TABLE_NAME = @p2
+		     ORDER BY c.ORDINAL_POSITION`
 		args = []any{orDefault(schema, "dbo"), table}
 	default:
 		q = `PRAGMA table_info(` + quoteIdent(table) + `)`

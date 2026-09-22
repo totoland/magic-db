@@ -1,17 +1,24 @@
 package httpserver
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
 	"io/fs"
 	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/totoland/sqlmcp/internal/chat"
 	"github.com/totoland/sqlmcp/internal/engine"
+	"github.com/totoland/sqlmcp/internal/mcpserver"
+	"github.com/totoland/sqlmcp/internal/procstats"
 	"github.com/totoland/sqlmcp/internal/store"
 )
 
@@ -20,6 +27,11 @@ type Server struct {
 	Web     fs.FS
 	Timeout time.Duration
 	MaxRows int
+	// DataDir and DefaultDataDir let the MCP settings page tell users when the
+	// MCP process must be started with an explicit -data flag to share app.db.
+	DataDir        string
+	DefaultDataDir string
+	stats          *procstats.Sampler
 }
 
 func New(st *store.Store, web fs.FS) *Server {
@@ -28,12 +40,15 @@ func New(st *store.Store, web fs.FS) *Server {
 		Web:     web,
 		Timeout: 30 * time.Second,
 		MaxRows: 500,
+		stats:   procstats.NewSampler(),
 	}
 }
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/health", s.health)
+	mux.HandleFunc("GET /api/stats", s.procStats)
+	mux.HandleFunc("GET /api/mcp", s.mcpInfo)
 	mux.HandleFunc("POST /api/test-connection", s.testUnsavedConnection)
 	mux.HandleFunc("GET /api/connections", s.listConnections)
 	mux.HandleFunc("POST /api/connections", s.saveConnection)
@@ -43,10 +58,35 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/connections/{id}/tables", s.listTables)
 	mux.HandleFunc("GET /api/connections/{id}/schema", s.listSchema)
 	mux.HandleFunc("GET /api/connections/{id}/tables/{table}", s.describeTable)
+	mux.HandleFunc("GET /api/connections/{id}/tables/{table}/indexes", s.listIndexes)
+	mux.HandleFunc("POST /api/connections/{id}/tables/{table}/rows", s.browseRows)
 	mux.HandleFunc("POST /api/connections/{id}/query", s.runQuery)
 	mux.HandleFunc("GET /api/history", s.history)
+	mux.HandleFunc("GET /api/settings", s.getSettings)
+	mux.HandleFunc("PUT /api/settings", s.putSettings)
+	mux.HandleFunc("GET /api/connections/{id}/migrations", s.listMigrations)
+	mux.HandleFunc("POST /api/connections/{id}/migrations", s.addMigration)
+	mux.HandleFunc("GET /api/connections/{id}/migrations/export", s.exportMigrations)
+	mux.HandleFunc("POST /api/connections/{id}/migrations/apply", s.applyMigrations)
+	mux.HandleFunc("PUT /api/migrations/{mid}", s.updateMigration)
+	mux.HandleFunc("DELETE /api/migrations/{mid}", s.deleteMigration)
+	mux.HandleFunc("GET /api/chat/status", s.chatStatus)
+	mux.HandleFunc("GET /api/chat/threads", s.listChatThreads)
+	mux.HandleFunc("POST /api/chat/threads", s.createChatThread)
+	mux.HandleFunc("DELETE /api/chat/threads/{tid}", s.deleteChatThread)
+	mux.HandleFunc("GET /api/chat/threads/{tid}/messages", s.listChatMessages)
+	mux.HandleFunc("POST /api/chat/threads/{tid}/send", s.chatSend)
+	mux.HandleFunc("GET /api/queries", s.listQueries)
+	mux.HandleFunc("POST /api/queries", s.saveQuery)
+	mux.HandleFunc("DELETE /api/queries/{id}", s.deleteQuery)
 	if s.Web != nil {
-		mux.Handle("/", http.FileServer(http.FS(s.Web)))
+		// Embedded files carry no modification time, so browsers cannot revalidate them.
+		// Force revalidation so a rebuilt binary is picked up on a normal reload.
+		files := http.FileServer(http.FS(s.Web))
+		mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Cache-Control", "no-cache")
+			files.ServeHTTP(w, r)
+		}))
 	}
 	return cors(mux)
 }
@@ -66,6 +106,538 @@ func cors(next http.Handler) http.Handler {
 
 func (s *Server) health(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true, "app": "sqlmcp"})
+}
+
+func (s *Server) procStats(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, 200, s.stats.Snapshot())
+}
+
+// mcpInfo powers Settings > MCP: where the binary is, which data dir it must use, and the tool list.
+// mcpLaunch describes how an external agent must start this binary as an MCP server.
+func (s *Server) mcpLaunch() (exe string, args []string, tempBuild, customData bool) {
+	exe, err := os.Executable()
+	if err == nil {
+		if real, err2 := filepath.EvalSymlinks(exe); err2 == nil {
+			exe = real
+		}
+	}
+	// `go run` places the binary in a go-buildNNNN temp dir (or the go-build cache); IDE debuggers use __debug_bin.
+	tempBuild = strings.Contains(exe, "go-build") || strings.Contains(exe, "__debug_bin")
+	customData = s.DataDir != "" && s.DefaultDataDir != "" && filepath.Clean(s.DataDir) != filepath.Clean(s.DefaultDataDir)
+	args = []string{"--mcp"}
+	if customData {
+		args = append(args, "-data", s.DataDir)
+	}
+	return exe, args, tempBuild, customData
+}
+
+func (s *Server) mcpInfo(w http.ResponseWriter, _ *http.Request) {
+	exe, _, tempBuild, customData := s.mcpLaunch()
+	writeJSON(w, 200, map[string]any{
+		"executable":     exe,
+		"tempBuild":      tempBuild,
+		"dataDir":        s.DataDir,
+		"defaultDataDir": s.DefaultDataDir,
+		"customDataDir":  customData,
+		"version":        mcpserver.Version,
+		"transport":      "stdio",
+		"tools":          mcpserver.Tools(),
+	})
+}
+
+// ---- settings ----
+
+// Keys whose values are secrets: the API reports only whether they are set.
+var secretSettings = map[string]bool{chat.KeyAPIKey: true}
+
+func (s *Server) getSettings(w http.ResponseWriter, _ *http.Request) {
+	all, err := s.Store.AllSettings()
+	if err != nil {
+		writeErr(w, 500, err)
+		return
+	}
+	out := map[string]any{}
+	for k, v := range all {
+		if secretSettings[k] {
+			out[k+"Set"] = v != ""
+			continue
+		}
+		out[k] = v
+	}
+	if _, ok := out["migrations.capture"]; !ok {
+		out["migrations.capture"] = "1"
+	}
+	writeJSON(w, 200, out)
+}
+
+func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
+	var in map[string]string
+	if err := readJSON(r, &in); err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	for k, v := range in {
+		if !strings.HasPrefix(k, "chat.") && !strings.HasPrefix(k, "migrations.") {
+			writeErr(w, 400, fmt.Errorf("unknown setting %q", k))
+			return
+		}
+		if err := s.Store.SetSetting(k, strings.TrimSpace(v)); err != nil {
+			writeErr(w, 500, err)
+			return
+		}
+	}
+	s.getSettings(w, r)
+}
+
+func (s *Server) captureEnabled() bool { return s.Store.GetSetting("migrations.capture", "1") != "0" }
+
+// captureDDL records a successful schema change into the connection's migration log.
+func (s *Server) captureDDL(c store.Connection, sqlText, source string) {
+	if !s.captureEnabled() {
+		return
+	}
+	k := engine.KindOf(c.Driver)
+	if k != engine.KindSQL && k != engine.KindOBKV {
+		return
+	}
+	if !engine.IsDDL(sqlText) {
+		return
+	}
+	_, _ = s.Store.AddMigration(store.Migration{ConnectionID: c.ID, Description: engine.DDLDescription(sqlText), SQL: sqlText, Driver: c.Driver, Source: source})
+}
+
+// ---- migrations ----
+
+func (s *Server) listMigrations(w http.ResponseWriter, r *http.Request) {
+	items, err := s.Store.ListMigrations(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, 500, err)
+		return
+	}
+	writeJSON(w, 200, items)
+}
+
+func (s *Server) addMigration(w http.ResponseWriter, r *http.Request) {
+	c, err := s.Store.GetConnection(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, 404, err)
+		return
+	}
+	var in struct {
+		Description string `json:"description"`
+		SQL         string `json:"sql"`
+	}
+	if err := readJSON(r, &in); err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	if in.Description == "" {
+		in.Description = engine.DDLDescription(in.SQL)
+	}
+	m, err := s.Store.AddMigration(store.Migration{ConnectionID: c.ID, Description: in.Description, SQL: in.SQL, Driver: c.Driver, Source: "manual"})
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	writeJSON(w, 200, m)
+}
+
+func (s *Server) updateMigration(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("mid"), 10, 64)
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	var in struct {
+		Description string `json:"description"`
+		SQL         string `json:"sql"`
+	}
+	if err := readJSON(r, &in); err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	m, err := s.Store.UpdateMigration(id, in.Description, in.SQL)
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	writeJSON(w, 200, m)
+}
+
+func (s *Server) deleteMigration(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("mid"), 10, 64)
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	if err := s.Store.DeleteMigration(id); err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// FlywayFileName follows Flyway's V<version>__<description>.sql convention.
+func FlywayFileName(m store.Migration) string {
+	return fmt.Sprintf("V%03d__%s.sql", m.Version, m.Description)
+}
+
+func migrationHeader(m store.Migration, c store.Connection) string {
+	return fmt.Sprintf("-- %s\n-- source: %s (%s) · captured %s · checksum %s\n", FlywayFileName(m), c.Name, m.Driver, m.CreatedAt.Format(time.RFC3339), m.Checksum)
+}
+
+// exportMigrations streams either a zip of Flyway files (format=flyway) or one combined
+// SQL script (format=sql). ?ids=1,2,3 limits the export.
+func (s *Server) exportMigrations(w http.ResponseWriter, r *http.Request) {
+	c, err := s.Store.GetConnection(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, 404, err)
+		return
+	}
+	items, err := s.Store.ListMigrations(c.ID)
+	if err != nil {
+		writeErr(w, 500, err)
+		return
+	}
+	items = filterMigrationIDs(items, r.URL.Query().Get("ids"))
+	base := store.SafeFileName(c.Name)
+	if r.URL.Query().Get("format") == "flyway" {
+		var buf bytes.Buffer
+		zw := zip.NewWriter(&buf)
+		for _, m := range items {
+			f, err := zw.Create(base + "/" + FlywayFileName(m))
+			if err != nil {
+				writeErr(w, 500, err)
+				return
+			}
+			_, _ = f.Write([]byte(migrationHeader(m, c) + strings.TrimSpace(m.SQL) + "\n"))
+		}
+		readme, _ := zw.Create(base + "/README.md")
+		fmt.Fprintf(readme, "# %s migrations\n\n%d scripts captured by sqlmcp from connection **%s** (%s).\n\nFiles follow Flyway naming (`V<version>__<description>.sql`). Point Flyway's `locations` at this folder, or run them in order with your own tooling.\n", c.Name, len(items), c.Name, c.Driver)
+		if err := zw.Close(); err != nil {
+			writeErr(w, 500, err)
+			return
+		}
+		w.Header().Set("Content-Type", "application/zip")
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s-migrations.zip"`, base))
+		_, _ = w.Write(buf.Bytes())
+		return
+	}
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "-- sqlmcp migration export · connection %s (%s) · %d scripts · %s\n\n", c.Name, c.Driver, len(items), time.Now().UTC().Format(time.RFC3339))
+	for _, m := range items {
+		sb.WriteString(migrationHeader(m, c))
+		body := strings.TrimSpace(m.SQL)
+		sb.WriteString(body)
+		if !strings.HasSuffix(body, ";") {
+			sb.WriteString(";")
+		}
+		sb.WriteString("\n\n")
+	}
+	w.Header().Set("Content-Type", "application/sql; charset=utf-8")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s-migrations.sql"`, base))
+	_, _ = w.Write([]byte(sb.String()))
+}
+
+func filterMigrationIDs(items []store.Migration, ids string) []store.Migration {
+	if strings.TrimSpace(ids) == "" {
+		return items
+	}
+	want := map[int64]bool{}
+	for _, p := range strings.Split(ids, ",") {
+		if n, err := strconv.ParseInt(strings.TrimSpace(p), 10, 64); err == nil {
+			want[n] = true
+		}
+	}
+	out := items[:0:0]
+	for _, m := range items {
+		if want[m.ID] {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// applyMigrations replays selected scripts on another connection, in version order, stopping
+// at the first failure. Applied scripts are appended to the target's own migration log.
+func (s *Server) applyMigrations(w http.ResponseWriter, r *http.Request) {
+	src, err := s.Store.GetConnection(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, 404, err)
+		return
+	}
+	var in struct {
+		TargetConnectionID string  `json:"targetConnectionId"`
+		IDs                []int64 `json:"ids"`
+		DryRun             bool    `json:"dryRun"`
+	}
+	if err := readJSON(r, &in); err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	target, err := s.Store.GetConnection(in.TargetConnectionID)
+	if err != nil {
+		writeErr(w, 400, fmt.Errorf("target connection not found"))
+		return
+	}
+	if target.ID == src.ID {
+		writeErr(w, 400, fmt.Errorf("target must be a different connection"))
+		return
+	}
+	if k := engine.KindOf(target.Driver); k != engine.KindSQL && k != engine.KindOBKV {
+		writeErr(w, 400, fmt.Errorf("target %q is not a SQL database", target.Name))
+		return
+	}
+	if target.ReadOnly && !in.DryRun {
+		writeErr(w, 400, fmt.Errorf("target connection %q is read-only; edit it and untick Read-only first", target.Name))
+		return
+	}
+	items, err := s.Store.ListMigrations(src.ID)
+	if err != nil {
+		writeErr(w, 500, err)
+		return
+	}
+	if len(in.IDs) > 0 {
+		ids := make([]string, 0, len(in.IDs))
+		for _, id := range in.IDs {
+			ids = append(ids, strconv.FormatInt(id, 10))
+		}
+		items = filterMigrationIDs(items, strings.Join(ids, ","))
+	}
+	// Skip scripts the target already has (same checksum).
+	existing, _ := s.Store.ListMigrations(target.ID)
+	have := map[string]bool{}
+	for _, m := range existing {
+		have[m.Checksum] = true
+	}
+	type result struct {
+		ID          int64  `json:"id"`
+		Version     int    `json:"version"`
+		Description string `json:"description"`
+		Status      string `json:"status"` // applied | skipped | failed | pending
+		Error       string `json:"error,omitempty"`
+		DurationMS  int64  `json:"durationMs,omitempty"`
+	}
+	results := make([]result, 0, len(items))
+	if in.DryRun {
+		for _, m := range items {
+			st := "pending"
+			if have[m.Checksum] {
+				st = "skipped"
+			}
+			results = append(results, result{ID: m.ID, Version: m.Version, Description: m.Description, Status: st})
+		}
+		writeJSON(w, 200, map[string]any{"dryRun": true, "target": store.PublicConnection(target), "results": results})
+		return
+	}
+	conn, err := engine.OpenSource(target)
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	defer conn.Close()
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
+	defer cancel()
+	failed := false
+	for _, m := range items {
+		res := result{ID: m.ID, Version: m.Version, Description: m.Description}
+		switch {
+		case failed:
+			res.Status = "pending"
+		case have[m.Checksum]:
+			res.Status = "skipped"
+		default:
+			start := time.Now()
+			_, qerr := conn.Execute(ctx, m.SQL, 1, true)
+			res.DurationMS = time.Since(start).Milliseconds()
+			_ = s.Store.AddHistory(store.HistoryEntry{ConnectionID: target.ID, SQL: m.SQL, OK: qerr == nil, Error: errString(qerr), DurationMS: res.DurationMS, Source: "migrate"})
+			if qerr != nil {
+				res.Status, res.Error, failed = "failed", qerr.Error(), true
+			} else {
+				res.Status = "applied"
+				_, _ = s.Store.AddMigration(store.Migration{ConnectionID: target.ID, Description: m.Description, SQL: m.SQL, Driver: target.Driver, Source: "applied:" + src.ID})
+			}
+		}
+		results = append(results, res)
+	}
+	writeJSON(w, 200, map[string]any{"dryRun": false, "target": store.PublicConnection(target), "results": results, "ok": !failed})
+}
+
+func errString(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+// ---- chat ----
+
+func (s *Server) chatConfig() chat.Config {
+	exe, args, _, _ := s.mcpLaunch()
+	return chat.Config{
+		Binary:     s.Store.GetSetting(chat.KeyBinary, ""),
+		APIKey:     s.Store.GetSetting(chat.KeyAPIKey, ""),
+		Model:      s.Store.GetSetting(chat.KeyModel, ""),
+		AgentDir:   s.Store.GetSetting(chat.KeyAgentDir, ""),
+		MCPCommand: exe,
+		MCPArgs:    args,
+		WorkDir:    s.DataDir,
+	}
+}
+
+func (s *Server) chatStatus(w http.ResponseWriter, r *http.Request) {
+	cfg := s.chatConfig()
+	st := chat.CheckStatus(r.Context(), cfg)
+	_, _, tempBuild, _ := s.mcpLaunch()
+	if r.URL.Query().Get("writeAgent") == "1" {
+		if p, err := chat.EnsureAgent(cfg); err == nil {
+			st.AgentPath, st.AgentExists = p, true
+		} else {
+			st.Problem = "could not write agent file: " + err.Error()
+			st.Ready = false
+		}
+	}
+	writeJSON(w, 200, map[string]any{"status": st, "tempBuild": tempBuild, "mcpCommand": cfg.MCPCommand, "mcpArgs": cfg.MCPArgs, "model": cfg.Model})
+}
+
+func (s *Server) listChatThreads(w http.ResponseWriter, _ *http.Request) {
+	items, err := s.Store.ListChatThreads()
+	if err != nil {
+		writeErr(w, 500, err)
+		return
+	}
+	writeJSON(w, 200, items)
+}
+
+func (s *Server) createChatThread(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Title        string `json:"title"`
+		ConnectionID string `json:"connectionId"`
+	}
+	_ = readJSON(r, &in)
+	t, err := s.Store.CreateChatThread(in.Title, in.ConnectionID)
+	if err != nil {
+		writeErr(w, 500, err)
+		return
+	}
+	writeJSON(w, 200, t)
+}
+
+func (s *Server) deleteChatThread(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("tid"), 10, 64)
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	if err := s.Store.DeleteChatThread(id); err != nil {
+		writeErr(w, 500, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+func (s *Server) listChatMessages(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("tid"), 10, 64)
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	items, err := s.Store.ListChatMessages(id)
+	if err != nil {
+		writeErr(w, 500, err)
+		return
+	}
+	writeJSON(w, 200, items)
+}
+
+// chatSend runs one assistant turn and streams events as Server-Sent Events.
+func (s *Server) chatSend(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("tid"), 10, 64)
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	thread, err := s.Store.GetChatThread(id)
+	if err != nil {
+		writeErr(w, 404, err)
+		return
+	}
+	var in struct {
+		Message      string `json:"message"`
+		ConnectionID string `json:"connectionId"`
+	}
+	if err := readJSON(r, &in); err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	in.Message = strings.TrimSpace(in.Message)
+	if in.Message == "" {
+		writeErr(w, 400, fmt.Errorf("message is empty"))
+		return
+	}
+	if s.Store.GetSetting(chat.KeyEnabled, "1") == "0" {
+		writeErr(w, 400, fmt.Errorf("AI chat is disabled in Settings > AI"))
+		return
+	}
+	// Persist the user turn and name the thread after the first message.
+	_, _ = s.Store.AddChatMessage(store.ChatMessage{ThreadID: id, Role: "user", Content: in.Message})
+	if thread.Title == "New chat" {
+		t := in.Message
+		if len(t) > 60 {
+			t = t[:60] + "…"
+		}
+		_ = s.Store.UpdateChatThread(id, t, "")
+	}
+	prompt := in.Message
+	if c, err := s.Store.GetConnection(in.ConnectionID); err == nil {
+		ro := "read-only"
+		if !c.ReadOnly {
+			ro = "writes allowed"
+		}
+		prompt = fmt.Sprintf("[Context: the user's active sqlmcp connection is id=%s name=%q driver=%s (%s). Use it unless asked otherwise.]\n\n%s", c.ID, c.Name, c.Driver, ro, in.Message)
+	}
+
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeErr(w, 500, fmt.Errorf("streaming unsupported"))
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(200)
+	flusher.Flush()
+
+	var answer strings.Builder
+	var toolEvents []chat.Event
+	sessionID := thread.KiroSessionID
+	send := func(e chat.Event) {
+		switch e.Type {
+		case "text":
+			answer.WriteString(e.Text)
+		case "tool_call", "tool_result":
+			toolEvents = append(toolEvents, e)
+		case "session":
+			if e.SessionID != "" {
+				sessionID = e.SessionID
+			}
+		}
+		b, _ := json.Marshal(e)
+		fmt.Fprintf(w, "data: %s\n\n", b)
+		flusher.Flush()
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
+	defer cancel()
+	if err := chat.Turn(ctx, s.chatConfig(), thread.KiroSessionID, prompt, send); err != nil && ctx.Err() == nil {
+		send(chat.Event{Type: "error", Text: err.Error()})
+	}
+	if sessionID != thread.KiroSessionID && sessionID != "" {
+		_ = s.Store.UpdateChatThread(id, "", sessionID)
+	}
+	if answer.Len() > 0 || len(toolEvents) > 0 {
+		ev, _ := json.Marshal(toolEvents)
+		_, _ = s.Store.AddChatMessage(store.ChatMessage{ThreadID: id, Role: "assistant", Content: answer.String(), Events: string(ev)})
+	}
 }
 
 func (s *Server) listConnections(w http.ResponseWriter, _ *http.Request) {
@@ -113,13 +685,12 @@ func (s *Server) deleteConnection(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) testConnection(w http.ResponseWriter, r *http.Request) {
-	c, db, err := s.open(r.PathValue("id"))
+	_, src, err := s.open(r.PathValue("id"))
 	if err != nil {
 		writeErr(w, 400, err)
 		return
 	}
-	_ = c
-	_ = db.Close()
+	_ = src.Close()
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
@@ -134,25 +705,25 @@ func (s *Server) testUnsavedConnection(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, fmt.Errorf("driver is required"))
 		return
 	}
-	db, err := engine.Open(c)
+	src, err := engine.OpenSource(c)
 	if err != nil {
 		writeErr(w, 400, err)
 		return
 	}
-	_ = db.Close()
-	writeJSON(w, 200, map[string]any{"ok": true, "driver": c.Driver})
+	_ = src.Close()
+	writeJSON(w, 200, map[string]any{"ok": true, "driver": c.Driver, "kind": engine.KindOf(c.Driver)})
 }
 
 func (s *Server) listTables(w http.ResponseWriter, r *http.Request) {
-	c, db, err := s.open(r.PathValue("id"))
+	_, src, err := s.open(r.PathValue("id"))
 	if err != nil {
 		writeErr(w, 400, err)
 		return
 	}
-	defer db.Close()
+	defer src.Close()
 	ctx, cancel := context.WithTimeout(r.Context(), s.Timeout)
 	defer cancel()
-	tables, err := engine.ListTables(ctx, db, c.Driver)
+	tables, err := src.ListTables(ctx)
 	if err != nil {
 		writeErr(w, 400, err)
 		return
@@ -161,15 +732,15 @@ func (s *Server) listTables(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) listSchema(w http.ResponseWriter, r *http.Request) {
-	c, db, err := s.open(r.PathValue("id"))
+	_, src, err := s.open(r.PathValue("id"))
 	if err != nil {
 		writeErr(w, 400, err)
 		return
 	}
-	defer db.Close()
+	defer src.Close()
 	ctx, cancel := context.WithTimeout(r.Context(), s.Timeout)
 	defer cancel()
-	cols, err := engine.ListSchemaColumns(ctx, db, c.Driver)
+	cols, err := src.ListSchemaColumns(ctx)
 	if err != nil {
 		writeErr(w, 400, err)
 		return
@@ -178,20 +749,98 @@ func (s *Server) listSchema(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) describeTable(w http.ResponseWriter, r *http.Request) {
-	c, db, err := s.open(r.PathValue("id"))
+	_, src, err := s.open(r.PathValue("id"))
 	if err != nil {
 		writeErr(w, 400, err)
 		return
 	}
-	defer db.Close()
+	defer src.Close()
 	ctx, cancel := context.WithTimeout(r.Context(), s.Timeout)
 	defer cancel()
-	cols, err := engine.DescribeTable(ctx, db, c.Driver, r.URL.Query().Get("schema"), r.PathValue("table"))
+	cols, err := src.DescribeTable(ctx, r.URL.Query().Get("schema"), r.PathValue("table"))
 	if err != nil {
 		writeErr(w, 400, err)
 		return
 	}
 	writeJSON(w, 200, cols)
+}
+
+func (s *Server) listIndexes(w http.ResponseWriter, r *http.Request) {
+	_, src, err := s.open(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	defer src.Close()
+	ctx, cancel := context.WithTimeout(r.Context(), s.Timeout)
+	defer cancel()
+	idx, err := src.ListIndexes(ctx, r.URL.Query().Get("schema"), r.PathValue("table"))
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	writeJSON(w, 200, idx)
+}
+
+// browseRows serves the table data browser: filtered, sorted, paginated rows plus a total count.
+// Column identifiers in filters/sort are validated against DescribeTable before use.
+func (s *Server) browseRows(w http.ResponseWriter, r *http.Request) {
+	_, src, err := s.open(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	defer src.Close()
+	var req engine.RowsRequest
+	if err := readJSON(r, &req); err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	req.Table = r.PathValue("table")
+	ctx, cancel := context.WithTimeout(r.Context(), s.Timeout)
+	defer cancel()
+	res, err := src.FetchRows(ctx, req)
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	writeJSON(w, 200, res)
+}
+
+func (s *Server) listQueries(w http.ResponseWriter, _ *http.Request) {
+	items, err := s.Store.ListSavedQueries()
+	if err != nil {
+		writeErr(w, 500, err)
+		return
+	}
+	writeJSON(w, 200, items)
+}
+
+func (s *Server) saveQuery(w http.ResponseWriter, r *http.Request) {
+	var q store.SavedQuery
+	if err := readJSON(r, &q); err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	saved, err := s.Store.SaveQuery(q)
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	writeJSON(w, 200, saved)
+}
+
+func (s *Server) deleteQuery(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	if err := s.Store.DeleteSavedQuery(id); err != nil {
+		writeErr(w, 500, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
 type queryReq struct {
@@ -202,12 +851,12 @@ type queryReq struct {
 
 func (s *Server) runQuery(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	c, db, err := s.open(id)
+	c, src, err := s.open(id)
 	if err != nil {
 		writeErr(w, 400, err)
 		return
 	}
-	defer db.Close()
+	defer src.Close()
 	var req queryReq
 	if err := readJSON(r, &req); err != nil {
 		writeErr(w, 400, err)
@@ -217,7 +866,7 @@ func (s *Server) runQuery(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), s.Timeout)
 	defer cancel()
 	start := time.Now()
-	res, qerr := engine.Execute(ctx, db, req.SQL, firstPositive(req.MaxRows, s.MaxRows), allow)
+	res, qerr := src.Execute(ctx, req.SQL, firstPositive(req.MaxRows, s.MaxRows), allow)
 	hist := store.HistoryEntry{
 		ConnectionID: id,
 		SQL:          req.SQL,
@@ -237,6 +886,9 @@ func (s *Server) runQuery(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, qerr)
 		return
 	}
+	if res.Mutating {
+		s.captureDDL(c, req.SQL, "ui")
+	}
 	writeJSON(w, 200, res)
 }
 
@@ -249,13 +901,13 @@ func (s *Server) history(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, items)
 }
 
-func (s *Server) open(id string) (store.Connection, *sql.DB, error) {
+func (s *Server) open(id string) (store.Connection, engine.Source, error) {
 	c, err := s.Store.GetConnection(id)
 	if err != nil {
 		return store.Connection{}, nil, err
 	}
-	db, err := engine.Open(c)
-	return c, db, err
+	src, err := engine.OpenSource(c)
+	return c, src, err
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

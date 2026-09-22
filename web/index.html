@@ -4,13 +4,29 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>sqlmcp</title>
+  <script>
+    // Apply theme before first paint to avoid a flash. Preference: "system" | "dark" | "light".
+    (function () {
+      var pref = "system";
+      try { pref = localStorage.getItem("sqlmcp.theme") || "system"; } catch (e) {}
+      var dark = pref === "system" ? window.matchMedia("(prefers-color-scheme: dark)").matches : pref === "dark";
+      document.documentElement.dataset.theme = dark ? "dark" : "light";
+    })();
+  </script>
   <script src="https://cdn.tailwindcss.com"></script>
   <script>
+    // Palette is driven by CSS variables (see styles.css) so the light theme can invert it.
+    const v = (name) => `rgb(var(--${name}) / <alpha-value>)`;
     tailwind.config = {
       theme: {
         extend: {
           colors: {
-            ink: { 950: "#09090b", 900: "#0c0c10", 800: "#15151c", 700: "#1f1f2a" },
+            white: v("white"),
+            ink: { 950: v("ink-950"), 900: v("ink-900"), 800: v("ink-800"), 700: v("ink-700") },
+            zinc: {
+              50: v("zinc-50"), 100: v("zinc-100"), 200: v("zinc-200"), 300: v("zinc-300"), 400: v("zinc-400"),
+              500: v("zinc-500"), 600: v("zinc-600"), 700: v("zinc-700"), 800: v("zinc-800"), 900: v("zinc-900"), 950: v("zinc-950"),
+            },
           },
         },
       },
@@ -20,56 +36,108 @@
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/codemirror@5.65.16/addon/hint/show-hint.css" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
-<body class="h-full bg-ink-950 text-zinc-200 antialiased overflow-hidden">
-  <div class="h-full flex">
-    <div id="sidebarOverlay" class="fixed inset-0 z-30 bg-black/50 hidden md:hidden"></div>
-    <aside id="sidebar" class="fixed inset-y-0 left-0 z-40 w-72 max-w-[85vw] border-r border-zinc-800 bg-ink-900 flex flex-col min-h-0 transform -translate-x-full transition-transform duration-200 md:static md:translate-x-0 md:max-w-none">
-      <div class="p-4 flex items-center gap-3">
-        <div class="h-9 w-9 rounded-xl bg-blue-600/20 text-blue-400 grid place-items-center font-semibold">SQL</div>
-        <div class="min-w-0 flex-1">
-          <h1 class="text-sm font-semibold text-white">sqlmcp</h1>
-          <p class="text-xs text-zinc-500">SQL client + MCP</p>
-        </div>
-        <button type="button" id="closeSidebar" class="md:hidden rounded-lg border border-zinc-700 px-2 py-1 text-sm text-zinc-300">Close</button>
+<body class="h-full bg-ink-950 text-zinc-200 antialiased overflow-hidden text-[13px]">
+  <div class="h-full flex flex-col">
+
+    <!-- Top bar -->
+    <header id="appHeader" class="h-12 shrink-0 flex items-center gap-2 px-3 border-b border-zinc-800 bg-ink-900 relative">
+      <div id="connStripe" class="absolute inset-x-0 bottom-0 h-[3px] hidden"></div>
+      <button type="button" id="openSidebar" class="tb-btn icon md:hidden" title="Menu" data-icon="bars-3"></button>
+      <button type="button" id="toggleSidebar" class="tb-btn icon hidden md:inline-flex" title="Toggle sidebar" data-icon="bars-3-bottom-left"></button>
+      <div class="flex items-center gap-1">
+        <button type="button" id="lockBtn" class="tb-btn icon hidden sm:inline-flex" title="Connection access" data-icon="lock-closed"></button>
+        <button type="button" id="newSqlTab" class="tb-btn font-semibold" title="New query (⌘E)"><span data-icon="code-bracket" data-icon-cls="w-3.5 h-3.5"></span><span id="newSqlLabel">SQL</span></button>
       </div>
-      <div class="px-4 pb-3">
-        <button id="newConn" class="w-full rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-sm font-medium py-2">New connection</button>
+      <div id="connPill" class="conn-pill flex-1 min-w-0 rounded-lg px-3 py-1.5 text-xs font-mono truncate">No connection</div>
+      <div class="flex items-center gap-1">
+        <button type="button" id="toggleChat" class="tb-btn" title="AI assistant (⌘J)"><span data-icon="sparkles" data-icon-cls="w-3.5 h-3.5"></span><span class="hidden sm:inline">AI</span></button>
+        <button type="button" id="refreshBtn" class="tb-btn icon" title="Refresh (⌘R)" data-icon="arrow-path"></button>
+        <button type="button" id="openSettings" class="tb-btn icon" title="Settings" data-icon="cog-6-tooth"></button>
       </div>
-      <div class="px-4 text-[11px] uppercase tracking-wider text-zinc-500">Connections</div>
-      <div id="connList" class="px-3 py-2 space-y-1 overflow-auto max-h-40 md:max-h-48"></div>
-      <div class="px-4 pt-2 text-[11px] uppercase tracking-wider text-zinc-500">Tables</div>
-      <div id="tableList" class="px-3 py-2 space-y-1 overflow-auto flex-1"></div>
-    </aside>
-    <main class="flex-1 min-w-0 min-h-0 grid grid-rows-[auto_minmax(140px,32vh)_1fr] md:grid-rows-[52px_220px_1fr]">
-      <header class="flex flex-wrap items-center justify-between gap-2 px-3 py-2 md:px-4 md:py-0 border-b border-zinc-800 bg-ink-900">
-        <div class="flex items-center gap-2 min-w-0">
-          <button type="button" id="openSidebar" class="md:hidden rounded-lg border border-zinc-700 px-2 py-1 text-sm">Menu</button>
-          <div id="activeMeta" class="text-sm text-zinc-400 truncate">No connection</div>
+    </header>
+
+    <div class="flex-1 min-h-0 flex relative">
+      <!-- Connection rail -->
+      <nav id="rail" class="w-14 shrink-0 border-r border-zinc-800 bg-ink-900 hidden md:flex flex-col items-center py-2 gap-1 overflow-y-auto">
+        <div id="railConns" class="flex flex-col items-center gap-1"></div>
+        <button type="button" id="newConn" class="rail-btn" title="New connection" data-icon="plus" data-icon-cls="w-5 h-5"></button>
+      </nav>
+
+      <!-- Sidebar -->
+      <div id="sidebarOverlay" class="fixed inset-0 z-30 bg-black/50 hidden md:hidden"></div>
+      <aside id="sidebar" class="fixed inset-y-0 left-0 z-40 w-72 max-w-[85vw] border-r border-zinc-800 bg-ink-900 flex flex-col min-h-0 transform -translate-x-full transition-transform duration-200 md:static md:translate-x-0 md:max-w-none md:relative md:shrink-0">
+        <div id="sidebarResizer" class="hidden md:block absolute top-0 right-0 h-full w-1.5 cursor-col-resize hover:bg-blue-500/40 active:bg-blue-500/60 -mr-[3px] z-10" title="Drag to resize · double-click to reset"></div>
+        <div class="flex items-center gap-1 px-2 pt-1 text-sm border-b border-zinc-800">
+          <button type="button" class="tab-btn side-tab active px-3 py-2 text-zinc-400 hover:text-zinc-200" data-tab="items">Items</button>
+          <button type="button" class="tab-btn side-tab px-3 py-2 text-zinc-400 hover:text-zinc-200" data-tab="queries">Queries</button>
+          <button type="button" class="tab-btn side-tab px-3 py-2 text-zinc-400 hover:text-zinc-200" data-tab="history">History</button>
+          <button type="button" class="tab-btn side-tab px-3 py-2 text-zinc-400 hover:text-zinc-200" data-tab="migrations">Migrations</button>
+          <button type="button" id="closeSidebar" class="md:hidden ml-auto tb-btn icon" title="Close" data-icon="x-mark"></button>
         </div>
-        <div class="flex items-center gap-3 shrink-0">
-          <label class="flex items-center gap-2 text-sm text-zinc-400">
-            <input type="checkbox" id="allowWrite" class="rounded border-zinc-700 bg-ink-800" />
-            <span class="hidden sm:inline">Allow writes</span>
-            <span class="sm:hidden">Write</span>
-          </label>
-          <button id="runBtn" class="rounded-lg bg-zinc-100 text-zinc-900 text-sm font-medium px-3 py-1.5 hover:bg-white">Run</button>
+        <div class="px-3 py-2 relative">
+          <span class="absolute left-5 top-1/2 -translate-y-1/2 text-zinc-500 pointer-events-none" data-icon="magnifying-glass" data-icon-cls="w-3.5 h-3.5"></span>
+          <input id="sideSearch" type="search" class="tb-input w-full !pl-7" placeholder="Search for item…" autocomplete="off" spellcheck="false" />
         </div>
-      </header>
-      <div id="editorWrap" class="min-h-0 overflow-hidden">
-        <textarea id="sql" spellcheck="false" placeholder="SELECT * FROM ..."></textarea>
-      </div>
-      <section class="min-h-0 overflow-auto">
-        <div id="status" class="px-3 md:px-4 py-2 text-sm text-zinc-500">Ready · Ctrl-Space for autocomplete</div>
-        <div class="overflow-auto">
-          <table id="grid" class="min-w-full text-sm"></table>
+        <div id="sideItems" class="flex-1 min-h-0 overflow-auto px-2 pb-2 side-pane"></div>
+        <div id="sideQueries" class="flex-1 min-h-0 overflow-auto px-2 pb-2 side-pane hidden"></div>
+        <div id="sideHistory" class="flex-1 min-h-0 overflow-auto px-2 pb-2 side-pane hidden"></div>
+        <div id="sideMigrations" class="flex-1 min-h-0 overflow-auto px-2 pb-2 side-pane hidden"></div>
+        <div id="mobileConns" class="md:hidden border-t border-zinc-800 px-2 py-2 space-y-1"></div>
+        <div class="border-t border-zinc-800 px-2 py-2 flex items-center gap-2">
+          <button type="button" id="editConn" class="tb-btn icon" title="Edit connection" data-icon="pencil-square"></button>
+          <select id="schemaSelect" class="tb-input flex-1 min-w-0" title="Schema"></select>
         </div>
-      </section>
-    </main>
+      </aside>
+
+      <!-- Main -->
+      <main class="flex-1 min-w-0 min-h-0 flex flex-col">
+        <div id="tabStrip" class="h-9 shrink-0 flex items-stretch border-b border-zinc-800 bg-ink-900 overflow-x-auto"></div>
+        <div id="tabBody" class="flex-1 min-h-0 relative">
+          <div id="emptyState" class="absolute inset-0 grid place-items-center text-zinc-500 text-sm">
+            <div class="text-center space-y-2">
+              <div class="flex justify-center text-zinc-600" data-icon="circle-stack" data-icon-cls="w-10 h-10"></div>
+              <div>Select an item from the sidebar, or press <kbd class="px-1.5 py-0.5 rounded border border-zinc-700 text-xs">⌘E</kbd> to open a query.</div>
+            </div>
+          </div>
+        </div>
+      </main>
+
+      <!-- AI chat dock -->
+      <aside id="chatDock" class="hidden fixed inset-y-0 right-0 z-30 w-[92vw] shadow-2xl md:static md:w-[26rem] md:shadow-none shrink-0 border-l border-zinc-800 bg-ink-900 flex-col min-h-0">
+        <div class="h-9 shrink-0 flex items-center gap-1 px-2 border-b border-zinc-800">
+          <select id="chatThreads" class="tb-input flex-1 min-w-0" title="Conversation"></select>
+          <button type="button" id="chatNew" class="tb-btn icon" title="New chat" data-icon="plus"></button>
+          <button type="button" id="chatDelete" class="tb-btn icon" title="Delete conversation" data-icon="trash"></button>
+          <button type="button" id="chatClose" class="tb-btn icon" title="Close" data-icon="x-mark"></button>
+        </div>
+        <div id="chatNotice" class="hidden px-3 py-2 text-xs border-b border-zinc-800 bg-amber-500/10 text-amber-300"></div>
+        <div id="chatMessages" class="flex-1 min-h-0 overflow-auto px-3 py-3 space-y-3 text-[13px]"></div>
+        <form id="chatForm" class="shrink-0 border-t border-zinc-800 p-2 flex flex-col gap-1.5">
+          <textarea id="chatInput" rows="2" class="tb-input w-full resize-none !py-2 !text-[13px]" placeholder="Ask about your data… (⏎ to send, ⇧⏎ newline)"></textarea>
+          <div class="flex items-center gap-2 text-[11px] text-zinc-500">
+            <span id="chatContext" class="truncate"></span>
+            <div class="ml-auto flex gap-1">
+              <button type="button" id="chatStop" class="tb-btn hidden text-rose-400">Stop</button>
+              <button type="submit" id="chatSendBtn" class="inline-flex items-center gap-1 rounded-lg bg-blue-600 hover:bg-blue-500 text-white px-3 py-1 font-medium"><span data-icon="paper-airplane" data-icon-cls="w-3.5 h-3.5"></span>Send</button>
+            </div>
+          </div>
+        </form>
+      </aside>
+    </div>
+
+    <footer id="statsBar" class="h-7 shrink-0 flex items-center gap-4 px-3 md:px-4 border-t border-zinc-800 bg-ink-900 text-[11px] text-zinc-500 font-mono whitespace-nowrap overflow-hidden">
+      <span id="statCpu" title="Process CPU (100% = one core)">CPU —</span>
+      <span id="statMem" title="Go heap in use / memory reserved from OS">MEM —</span>
+      <span id="statGo" class="hidden sm:inline" title="Goroutines">GR —</span>
+      <span id="statUp" class="hidden md:inline ml-auto" title="Uptime">up —</span>
+    </footer>
   </div>
 
+  <!-- Connection dialog -->
   <dialog id="connDialog" class="w-[28rem] max-w-[92vw] rounded-2xl border border-zinc-800 bg-ink-800 text-zinc-200 p-0 backdrop:bg-black/60">
     <form id="connForm" class="p-5 space-y-3">
-      <h2 class="text-base font-semibold text-white">Connection</h2>
+      <h2 id="connDialogTitle" class="text-base font-semibold text-white">Connection</h2>
+      <input type="hidden" name="id" />
       <label class="block text-xs text-zinc-400">Name<input name="name" required class="mt-1 w-full rounded-lg bg-ink-950 border border-zinc-700 px-3 py-2 text-sm text-zinc-100" /></label>
       <label class="block text-xs text-zinc-400">Driver
         <select name="driver" class="mt-1 w-full rounded-lg bg-ink-950 border border-zinc-700 px-3 py-2 text-sm text-zinc-100">
@@ -77,26 +145,160 @@
           <option value="postgres">PostgreSQL</option>
           <option value="mysql">MySQL</option>
           <option value="mssql">SQL Server</option>
+          <option value="redis">Redis</option>
+          <option value="opensearch">OpenSearch</option>
+          <option value="obkv">OceanBase OBKV</option>
         </select>
       </label>
-      <label class="block text-xs text-zinc-400">Host / SQLite path<input name="host" placeholder="127.0.0.1 or /path/to.db" class="mt-1 w-full rounded-lg bg-ink-950 border border-zinc-700 px-3 py-2 text-sm text-zinc-100" /></label>
-      <label class="block text-xs text-zinc-400">Port<input name="port" type="number" class="mt-1 w-full rounded-lg bg-ink-950 border border-zinc-700 px-3 py-2 text-sm text-zinc-100" /></label>
-      <label class="block text-xs text-zinc-400">User<input name="user" class="mt-1 w-full rounded-lg bg-ink-950 border border-zinc-700 px-3 py-2 text-sm text-zinc-100" /></label>
-      <label class="block text-xs text-zinc-400">Password<input name="password" type="password" class="mt-1 w-full rounded-lg bg-ink-950 border border-zinc-700 px-3 py-2 text-sm text-zinc-100" /></label>
-      <label class="block text-xs text-zinc-400">Database<input name="database" class="mt-1 w-full rounded-lg bg-ink-950 border border-zinc-700 px-3 py-2 text-sm text-zinc-100" /></label>
-      <label class="block text-xs text-zinc-400">DSN override<input name="dsn" placeholder="optional full DSN" class="mt-1 w-full rounded-lg bg-ink-950 border border-zinc-700 px-3 py-2 text-sm text-zinc-100" /></label>
+      <label class="block text-xs text-zinc-400"><span id="lblHost">Host / SQLite path</span><input name="host" placeholder="127.0.0.1 or /path/to.db" class="mt-1 w-full rounded-lg bg-ink-950 border border-zinc-700 px-3 py-2 text-sm text-zinc-100" /></label>
+      <div class="grid grid-cols-2 gap-3">
+        <label class="block text-xs text-zinc-400">Port<input name="port" type="number" class="mt-1 w-full rounded-lg bg-ink-950 border border-zinc-700 px-3 py-2 text-sm text-zinc-100" /></label>
+        <label class="block text-xs text-zinc-400" id="dbField"><span id="lblDb">Database</span><input name="database" class="mt-1 w-full rounded-lg bg-ink-950 border border-zinc-700 px-3 py-2 text-sm text-zinc-100" /></label>
+      </div>
+      <div class="grid grid-cols-2 gap-3">
+        <label class="block text-xs text-zinc-400">User<input name="user" class="mt-1 w-full rounded-lg bg-ink-950 border border-zinc-700 px-3 py-2 text-sm text-zinc-100" /></label>
+        <label class="block text-xs text-zinc-400">Password<input name="password" type="password" placeholder="unchanged if blank" class="mt-1 w-full rounded-lg bg-ink-950 border border-zinc-700 px-3 py-2 text-sm text-zinc-100" /></label>
+      </div>
+      <label class="block text-xs text-zinc-400">DSN override<input name="dsn" id="dsnInput" placeholder="optional full DSN" class="mt-1 w-full rounded-lg bg-ink-950 border border-zinc-700 px-3 py-2 text-sm text-zinc-100" /></label>
+      <fieldset>
+        <legend class="text-xs text-zinc-400 mb-1.5">Color</legend>
+        <div id="colorSwatches" class="flex flex-wrap gap-2"></div>
+      </fieldset>
       <label class="flex items-center gap-2 text-sm text-zinc-300"><input type="checkbox" name="readOnly" checked class="rounded border-zinc-700" /> Read-only (blocks writes)</label>
       <p id="testResult" class="text-sm min-h-5"></p>
-      <div class="flex justify-end gap-2 pt-1">
-        <button type="button" class="rounded-lg border border-zinc-700 px-3 py-1.5 text-sm" id="testConn">Test</button>
-        <button type="button" class="rounded-lg border border-zinc-700 px-3 py-1.5 text-sm" id="cancelConn">Cancel</button>
+      <div class="flex items-center gap-2 pt-1">
+        <button type="button" class="tb-btn text-rose-400 hidden" id="deleteConn">Delete</button>
+        <div class="flex-1"></div>
+        <button type="button" class="tb-btn" id="testConn">Test</button>
+        <button type="button" class="tb-btn" id="cancelConn">Cancel</button>
         <button type="submit" class="rounded-lg bg-blue-600 px-3 py-1.5 text-sm text-white" id="saveConn">Save</button>
       </div>
     </form>
   </dialog>
 
+  <!-- Save query dialog -->
+  <dialog id="saveQueryDialog" class="w-[24rem] max-w-[92vw] rounded-2xl border border-zinc-800 bg-ink-800 text-zinc-200 p-0 backdrop:bg-black/60">
+    <form id="saveQueryForm" class="p-5 space-y-3">
+      <h2 class="text-base font-semibold text-white">Save query</h2>
+      <label class="block text-xs text-zinc-400">Name<input name="name" required class="mt-1 w-full rounded-lg bg-ink-950 border border-zinc-700 px-3 py-2 text-sm text-zinc-100" /></label>
+      <div class="flex justify-end gap-2 pt-1">
+        <button type="button" class="tb-btn" id="cancelSaveQuery">Cancel</button>
+        <button type="submit" class="rounded-lg bg-blue-600 px-3 py-1.5 text-sm text-white">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Add migration dialog -->
+  <dialog id="migAddDialog" class="w-[36rem] max-w-[94vw] rounded-2xl border border-zinc-800 bg-ink-800 text-zinc-200 p-0 backdrop:bg-black/60">
+    <form id="migAddForm" class="p-5 space-y-3">
+      <h2 class="text-base font-semibold text-white">Add migration script</h2>
+      <label class="block text-xs text-zinc-400">Description<input name="description" class="tb-input w-full mt-1" placeholder="auto from SQL if empty, e.g. create_table_users" /></label>
+      <label class="block text-xs text-zinc-400">DDL<textarea name="sql" rows="8" required class="tb-input w-full mt-1 font-mono !text-[12px]" placeholder="CREATE TABLE …"></textarea></label>
+      <div class="flex justify-end gap-2 pt-1">
+        <button type="button" class="tb-btn" id="migAddCancel">Cancel</button>
+        <button type="submit" class="rounded-lg bg-blue-600 px-3 py-1.5 text-sm text-white">Add</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Apply migrations dialog -->
+  <dialog id="migApplyDialog" class="w-[40rem] max-w-[94vw] rounded-2xl border border-zinc-800 bg-ink-800 text-zinc-200 p-0 backdrop:bg-black/60">
+    <div class="p-5 space-y-3">
+      <h2 class="text-base font-semibold text-white">Apply migrations to another connection</h2>
+      <div class="flex items-center gap-2 text-sm">
+        <span class="text-zinc-400">Target</span>
+        <select id="migTarget" class="tb-input flex-1"></select>
+      </div>
+      <div id="migApplyList" class="rounded-lg border border-zinc-800 max-h-72 overflow-auto text-xs"></div>
+      <p id="migApplyNote" class="text-xs text-zinc-500">Scripts already present on the target (same checksum) are skipped. Execution stops at the first failure.</p>
+      <div class="flex justify-end gap-2 pt-1">
+        <button type="button" class="tb-btn" id="migApplyCancel">Close</button>
+        <button type="button" class="tb-btn" id="migApplyPreview">Preview</button>
+        <button type="button" class="rounded-lg bg-blue-600 px-3 py-1.5 text-sm text-white disabled:opacity-50" id="migApplyRun" disabled>Apply</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Settings dialog -->
+  <dialog id="settingsDialog" class="w-[40rem] max-w-[94vw] rounded-2xl border border-zinc-800 bg-ink-800 text-zinc-200 p-0 backdrop:bg-black/60">
+    <div class="flex flex-col max-h-[85vh]">
+      <div class="flex items-center gap-1 px-4 pt-3 border-b border-zinc-800">
+        <h2 class="text-base font-semibold text-white mr-3 pb-2">Settings</h2>
+        <button type="button" class="tab-btn set-tab active px-3 py-2 text-sm text-zinc-400 hover:text-zinc-200" data-tab="general">General</button>
+        <button type="button" class="tab-btn set-tab px-3 py-2 text-sm text-zinc-400 hover:text-zinc-200" data-tab="mcp">MCP</button>
+        <button type="button" class="tab-btn set-tab px-3 py-2 text-sm text-zinc-400 hover:text-zinc-200" data-tab="ai">AI</button>
+        <button type="button" id="closeSettings" class="ml-auto tb-btn icon mb-1" title="Close" data-icon="x-mark"></button>
+      </div>
+
+      <div id="setGeneral" class="set-pane p-5 space-y-5 overflow-auto">
+        <fieldset class="space-y-2">
+          <legend class="text-xs text-zinc-400 mb-1">Theme</legend>
+          <div id="themeOptions" class="grid grid-cols-3 gap-2">
+            <label class="cursor-pointer rounded-lg border border-zinc-700 px-3 py-2 text-sm text-center has-[:checked]:border-blue-500 has-[:checked]:bg-blue-500/10 has-[:checked]:text-white">
+              <input type="radio" name="theme" value="system" class="sr-only" />System
+            </label>
+            <label class="cursor-pointer rounded-lg border border-zinc-700 px-3 py-2 text-sm text-center has-[:checked]:border-blue-500 has-[:checked]:bg-blue-500/10 has-[:checked]:text-white">
+              <input type="radio" name="theme" value="dark" class="sr-only" />Dark
+            </label>
+            <label class="cursor-pointer rounded-lg border border-zinc-700 px-3 py-2 text-sm text-center has-[:checked]:border-blue-500 has-[:checked]:bg-blue-500/10 has-[:checked]:text-white">
+              <input type="radio" name="theme" value="light" class="sr-only" />Light
+            </label>
+          </div>
+          <p class="text-xs text-zinc-500">System follows your OS appearance and switches automatically.</p>
+        </fieldset>
+        <fieldset class="space-y-2">
+          <legend class="text-xs text-zinc-400 mb-1">Migrations</legend>
+          <label class="flex items-start gap-2 text-sm text-zinc-300"><input type="checkbox" id="setCapture" class="mt-0.5 rounded border-zinc-700" />
+            <span>Capture every successful DDL statement (CREATE / ALTER / DROP / TRUNCATE / RENAME) into the connection's migration log<span class="block text-xs text-zinc-500">Flyway-style versioned scripts you can export or replay on another connection. Applies to SQL connections run from the UI or by an AI agent over MCP.</span></span></label>
+        </fieldset>
+        <fieldset class="space-y-2">
+          <legend class="text-xs text-zinc-400 mb-1">Rows per page</legend>
+          <select id="defaultLimit" class="tb-input w-full">
+            <option value="50">50</option>
+            <option value="100">100</option>
+            <option value="200">200</option>
+            <option value="500">500</option>
+            <option value="1000">1000</option>
+          </select>
+        </fieldset>
+      </div>
+
+      <div id="setMcp" class="set-pane p-5 space-y-5 overflow-auto hidden">
+        <div class="text-xs text-zinc-500">Loading…</div>
+      </div>
+
+      <div id="setAi" class="set-pane p-5 space-y-5 overflow-auto hidden">
+        <div id="aiStatus" class="rounded-lg border border-zinc-800 px-3 py-2 text-xs text-zinc-400">Checking Kiro CLI…</div>
+        <label class="flex items-center gap-2 text-sm text-zinc-300"><input type="checkbox" id="aiEnabled" class="rounded border-zinc-700" /> Enable the AI assistant</label>
+        <fieldset class="space-y-1">
+          <legend class="text-xs text-zinc-400 mb-1">Kiro API key</legend>
+          <div class="flex gap-2">
+            <input id="aiApiKey" type="password" autocomplete="off" spellcheck="false" placeholder="ksk_…" class="tb-input flex-1 font-mono" />
+            <button type="button" id="aiApiKeySave" class="tb-btn">Save</button>
+            <button type="button" id="aiApiKeyClear" class="tb-btn text-rose-400">Clear</button>
+          </div>
+          <p id="aiApiKeyState" class="text-xs text-zinc-500"></p>
+          <p class="text-xs text-zinc-500">Create a key at <span class="font-mono text-zinc-300">app.kiro.dev</span> (Pro subscriptions). It is passed to the CLI as <code>KIRO_API_KEY</code> for each request and stored in <code>app.db</code> like connection passwords. Leave empty to use <code>kiro-cli login</code>.</p>
+        </fieldset>
+        <div class="grid grid-cols-2 gap-3">
+          <label class="block text-xs text-zinc-400">kiro-cli path<input id="aiBinary" class="tb-input w-full mt-1 font-mono" placeholder="kiro-cli" /></label>
+          <label class="block text-xs text-zinc-400">Model (optional)<input id="aiModel" class="tb-input w-full mt-1 font-mono" placeholder="default" /></label>
+        </div>
+        <div class="rounded-lg border border-zinc-800 p-3 text-xs text-zinc-400 space-y-1.5">
+          <div class="text-zinc-300">How it is sandboxed</div>
+          <p>Each message runs <code>kiro-cli chat --no-interactive --agent sqlmcp</code>. The <code>sqlmcp</code> agent is generated by this app with <code>"tools": ["@sqlmcp"]</code>, so the model can only call this app's MCP tools (list tables, describe, run queries, history, migrations). No shell, file or web access. Write statements still require a writable connection.</p>
+          <div class="flex items-center gap-2 pt-1">
+            <button type="button" id="aiWriteAgent" class="tb-btn">Rewrite agent file</button>
+            <span id="aiAgentPath" class="font-mono text-zinc-500 truncate"></span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
   <script src="https://cdn.jsdelivr.net/npm/codemirror@5.65.16/lib/codemirror.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/codemirror@5.65.16/mode/sql/sql.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/codemirror@5.65.16/mode/javascript/javascript.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/codemirror@5.65.16/addon/hint/show-hint.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/codemirror@5.65.16/addon/hint/sql-hint.min.js"></script>
   <script src="/app.js"></script>
