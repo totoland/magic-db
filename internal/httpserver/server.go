@@ -487,15 +487,15 @@ func (s *Server) chatConfig() chat.Config {
 
 func (s *Server) chatStatus(w http.ResponseWriter, r *http.Request) {
 	cfg := s.chatConfig()
-	st := chat.CheckStatus(r.Context(), cfg)
 	_, _, tempBuild, _ := s.mcpLaunch()
+	var writeErr error
 	if r.URL.Query().Get("writeAgent") == "1" {
-		if p, err := chat.EnsureAgent(cfg); err == nil {
-			st.AgentPath, st.AgentExists = p, true
-		} else {
-			st.Problem = "could not write agent file: " + err.Error()
-			st.Ready = false
-		}
+		_, writeErr = chat.EnsureAgent(cfg) // write first so the status below reflects the new file
+	}
+	st := chat.CheckStatus(r.Context(), cfg)
+	if writeErr != nil {
+		st.Problem = "could not write agent file: " + writeErr.Error()
+		st.Ready = false
 	}
 	writeJSON(w, 200, map[string]any{"status": st, "tempBuild": tempBuild, "mcpCommand": cfg.MCPCommand, "mcpArgs": cfg.MCPArgs, "model": cfg.Model})
 }
@@ -589,12 +589,23 @@ func (s *Server) chatSend(w http.ResponseWriter, r *http.Request) {
 		_ = s.Store.UpdateChatThread(id, t, "")
 	}
 	prompt := in.Message
-	if c, err := s.Store.GetConnection(in.ConnectionID); err == nil {
-		ro := "read-only"
-		if !c.ReadOnly {
-			ro = "writes allowed"
+	if all, err := s.Store.ListConnections(); err == nil && len(all) > 0 {
+		var sb strings.Builder
+		sb.WriteString("[Context: saved sqlmcp connections (id · name · driver · access):\n")
+		for _, c := range all {
+			ro := "read-only"
+			if !c.ReadOnly {
+				ro = "writes allowed"
+			}
+			mark := ""
+			if c.ID == in.ConnectionID {
+				mark = "  <- currently active in the UI"
+			}
+			fmt.Fprintf(&sb, "- %s · %q · %s · %s%s\n", c.ID, c.Name, c.Driver, ro, mark)
 		}
-		prompt = fmt.Sprintf("[Context: the user's active sqlmcp connection is id=%s name=%q driver=%s (%s). Use it unless asked otherwise.]\n\n%s", c.ID, c.Name, c.Driver, ro, in.Message)
+		sb.WriteString("Default to the active connection; use any other when the user names it or the question clearly concerns it. All of them are reachable through the same tools.]\n\n")
+		sb.WriteString(in.Message)
+		prompt = sb.String()
 	}
 
 	flusher, ok := w.(http.Flusher)

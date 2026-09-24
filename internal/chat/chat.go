@@ -44,11 +44,48 @@ type Config struct {
 	WorkDir string
 }
 
-func (c Config) binary() string {
-	if strings.TrimSpace(c.Binary) == "" {
-		return "kiro-cli"
+// command splits the Binary setting into executable + leading arguments, so a value like
+// "kiro-cli --v3" or "/opt/kiro/kiro-cli --agent-engine v3" works. Quotes are honoured.
+func (c Config) command() (string, []string) {
+	parts := splitCommand(c.Binary)
+	if len(parts) == 0 {
+		return "kiro-cli", nil
 	}
-	return c.Binary
+	return parts[0], parts[1:]
+}
+
+func (c Config) binary() string { b, _ := c.command(); return b }
+
+func splitCommand(s string) []string {
+	var out []string
+	var cur strings.Builder
+	in, q := false, byte(0)
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		switch {
+		case q != 0:
+			if ch == q {
+				q = 0
+			} else {
+				cur.WriteByte(ch)
+			}
+		case ch == '"' || ch == '\'':
+			q, in = ch, true
+		case ch == ' ' || ch == '\t' || ch == '\n':
+			if in {
+				out = append(out, cur.String())
+				cur.Reset()
+				in = false
+			}
+		default:
+			in = true
+			cur.WriteByte(ch)
+		}
+	}
+	if in {
+		out = append(out, cur.String())
+	}
+	return out
 }
 
 func (c Config) agentDir() (string, error) {
@@ -92,9 +129,12 @@ type AgentFile struct {
 	AllowedTools []string                  `json:"allowedTools"`
 	Resources    []string                  `json:"resources"`
 	// Do not merge the user's global MCP servers: the assistant must see only sqlmcp.
-	UseLegacyMcpJson bool    `json:"useLegacyMcpJson"`
-	IncludeMcpJson   bool    `json:"includeMcpJson"`
-	Model            *string `json:"model"`
+	// Kiro treats useLegacyMcpJson and includeMcpJson as aliases of one field, so exactly one
+	// must be present or the file is rejected as having a duplicate field. Unknown fields
+	// (e.g. includePowers) make the V3 engine discard the agent and run the unrestricted
+	// default one, so nothing beyond this documented set may be added here.
+	IncludeMcpJson bool    `json:"includeMcpJson"`
+	Model          *string `json:"model"`
 }
 
 // BuildAgent returns the agent document for this config.
@@ -111,12 +151,11 @@ func BuildAgent(c Config) AgentFile {
 		MCPServers: map[string]map[string]any{
 			"sqlmcp": {"command": c.MCPCommand, "args": c.MCPArgs, "timeout": 120000},
 		},
-		Tools:            []string{"@sqlmcp"},
-		AllowedTools:     []string{"@sqlmcp"},
-		Resources:        []string{},
-		UseLegacyMcpJson: false,
-		IncludeMcpJson:   false,
-		Model:            model,
+		Tools:          []string{"@sqlmcp"},
+		AllowedTools:   []string{"@sqlmcp"},
+		Resources:      []string{},
+		IncludeMcpJson: false,
+		Model:          model,
 	}
 }
 
@@ -161,13 +200,19 @@ func CheckStatus(ctx context.Context, c Config) Status {
 		_, statErr := os.Stat(p)
 		st.AgentExists = statErr == nil
 	}
-	path, err := exec.LookPath(c.binary())
+	bin, extra := c.command()
+	path, err := exec.LookPath(bin)
 	if err != nil {
-		st.Problem = fmt.Sprintf("%s not found on PATH. Install Kiro CLI (https://kiro.dev/cli) or set the path in Settings > AI.", c.binary())
+		st.Problem = fmt.Sprintf("%s not found on PATH. Install Kiro CLI (https://kiro.dev/cli) or set the path in Settings > AI (flags such as --v3 may follow the path).", bin)
 		return st
 	}
+	if len(extra) > 0 {
+		st.Binary = path + " " + strings.Join(extra, " ")
+	}
 	st.Found = true
-	st.Binary = path
+	if len(extra) == 0 {
+		st.Binary = path
+	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	if out, err := exec.CommandContext(ctx, path, "--version").Output(); err == nil {
@@ -190,6 +235,22 @@ func CheckStatus(ctx context.Context, c Config) Status {
 	default:
 		st.Problem = "Kiro CLI is not logged in and no API key is set. Paste a Kiro API key (ksk_…) in Settings > AI, or run `kiro-cli login` in a terminal."
 	}
+	// Validate the agent file with the CLI itself; an unloadable agent would mean an unrestricted run.
+	if st.AgentExists && st.Ready {
+		vctx, vcancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer vcancel()
+		val := exec.CommandContext(vctx, path, "agent", "validate", "--path", st.AgentPath)
+		val.Env = who.Env
+		out, _ := val.CombinedOutput()
+		msg := strings.TrimSpace(stripANSI(string(out)))
+		low := strings.ToLower(msg)
+		// A valid file yields exit 0 and no output. Only an explicit rejection blocks chat;
+		// timeouts or "not logged in" are inconclusive and must not.
+		if (strings.Contains(low, "invalid") || strings.Contains(low, "error")) && !strings.Contains(low, "not logged in") {
+			st.Ready = false
+			st.Problem = "Kiro rejects the generated agent file, so chats would run unsandboxed and are blocked: " + firstLine(msg) + ". Press 'Rewrite agent file'; if it persists, report the message."
+		}
+	}
 	return st
 }
 
@@ -198,6 +259,31 @@ func firstLine(s string) string {
 		return s[:i]
 	}
 	return s
+}
+
+// sqlmcpTools are the only tools the assistant may call. Kiro exposes MCP tools under several
+// spellings depending on engine: "sqlmcp___execute_sql", "@sqlmcp/execute_sql", "mcp_sqlmcp_execute_sql".
+var sqlmcpTools = map[string]bool{"list_connections": true, "list_tables": true, "describe_table": true, "execute_sql": true, "query_history": true, "list_migrations": true}
+
+// kiroInternalTools are harmless bookkeeping tools the V3 engine always exposes.
+var kiroInternalTools = map[string]bool{"disclose_context": true, "update_session_information": true, "todo_list": true}
+
+// IsAllowedTool reports whether a tool title/name is inside the sandbox.
+func IsAllowedTool(title string) bool {
+	name := strings.TrimSpace(title)
+	for _, pre := range []string{"sqlmcp___", "@sqlmcp/", "mcp_sqlmcp_"} {
+		if strings.HasPrefix(name, pre) {
+			return sqlmcpTools[strings.TrimPrefix(name, pre)]
+		}
+	}
+	return sqlmcpTools[name] || kiroInternalTools[name]
+}
+
+// isAgentFallbackLine matches Kiro's stderr warning when it could not load our agent and
+// silently ran the unrestricted default one.
+func isAgentFallbackLine(line string) bool {
+	l := strings.ToLower(line)
+	return strings.Contains(l, `using "default"`) || strings.Contains(l, "needs upgrading") || (strings.Contains(l, "agent") && strings.Contains(l, "not found"))
 }
 
 // Event is one streamed item sent to the UI.
@@ -223,7 +309,9 @@ func Turn(ctx context.Context, c Config, resumeID, prompt string, emit func(Even
 	if err != nil {
 		return fmt.Errorf("write agent file: %w", err)
 	}
+	bin, extra := c.command()
 	args := []string{"chat", "--no-interactive", "--output-format", "stream-json", "--agent", AgentName, "--trust-tools=@sqlmcp"}
+	args = append(args, extra...) // user-supplied flags from Settings > AI, e.g. --v3
 	if resumeID != "" {
 		args = append(args, "--resume-id", resumeID)
 	}
@@ -231,7 +319,7 @@ func Turn(ctx context.Context, c Config, resumeID, prompt string, emit func(Even
 		args = append(args, "--model", c.Model)
 	}
 	args = append(args, prompt)
-	cmd := exec.CommandContext(ctx, c.binary(), args...)
+	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Dir = c.WorkDir
 	cmd.Env = append(os.Environ(), "NO_COLOR=1", "TERM=dumb", "KIRO_AGENT_DIR="+filepath.Dir(agentPath))
 	if strings.TrimSpace(c.APIKey) != "" {
@@ -246,10 +334,27 @@ func Turn(ctx context.Context, c Config, resumeID, prompt string, emit func(Even
 		return err
 	}
 	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("start %s: %w", c.binary(), err)
+		return fmt.Errorf("start %s: %w", bin, err)
 	}
 	var mu sync.Mutex
 	safeEmit := func(e Event) { mu.Lock(); emit(e); mu.Unlock() }
+
+	// Sandbox guard: the first sign that Kiro is not running our restricted agent kills the
+	// process. Kiro falls back to its unrestricted default agent silently, so we must not
+	// rely on the agent file alone.
+	var abortMu sync.Mutex
+	abortReason := ""
+	abort := func(reason string) {
+		abortMu.Lock()
+		defer abortMu.Unlock()
+		if abortReason != "" {
+			return
+		}
+		abortReason = reason
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+	}
 
 	var wg sync.WaitGroup
 	var stderrBuf strings.Builder
@@ -265,10 +370,17 @@ func Turn(ctx context.Context, c Config, resumeID, prompt string, emit func(Even
 			}
 			stderrBuf.WriteString(line)
 			stderrBuf.WriteByte('\n')
+			if isAgentFallbackLine(line) {
+				abort("Kiro did not load the sqlmcp agent and would have run its unrestricted default agent (" + line + "). Open Settings > AI and press 'Rewrite agent file', then retry.")
+				continue
+			}
+			if isNoiseLine(line) {
+				continue
+			}
 			safeEmit(Event{Type: "log", Text: line})
 		}
 	}()
-	p := &parser{emit: safeEmit}
+	p := &parser{emit: safeEmit, abort: abort}
 	go func() {
 		defer wg.Done()
 		sc := bufio.NewScanner(stdout)
@@ -283,13 +395,26 @@ func Turn(ctx context.Context, c Config, resumeID, prompt string, emit func(Even
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
+	abortMu.Lock()
+	reason := abortReason
+	abortMu.Unlock()
+	if reason != "" {
+		safeEmit(Event{Type: "error", Text: "Sandbox check failed: " + reason})
+		return nil
+	}
 	if werr != nil {
 		code := -1
 		var ee *exec.ExitError
 		if errors.As(werr, &ee) {
 			code = ee.ExitCode()
 		}
-		msg := strings.TrimSpace(stderrBuf.String())
+		var meaningful []string
+		for _, l := range strings.Split(stderrBuf.String(), "\n") {
+			if l != "" && !isNoiseLine(l) {
+				meaningful = append(meaningful, l)
+			}
+		}
+		msg := strings.TrimSpace(strings.Join(meaningful, "\n"))
 		if msg == "" {
 			msg = werr.Error()
 		}
@@ -304,6 +429,16 @@ func Turn(ctx context.Context, c Config, resumeID, prompt string, emit func(Even
 	}
 	safeEmit(Event{Type: "done"})
 	return nil
+}
+
+// isNoiseLine hides Kiro's routine stderr chatter (info logs, Node runtime warnings) from the UI.
+func isNoiseLine(line string) bool {
+	l := strings.ToLower(line)
+	return strings.HasPrefix(l, "[info]") ||
+		strings.Contains(l, "experimentalwarning") ||
+		strings.Contains(l, "--trace-warnings") ||
+		strings.Contains(l, "[krs]") ||
+		strings.Contains(l, "kas.server")
 }
 
 func friendlyError(msg string) string {
@@ -323,10 +458,22 @@ func friendlyError(msg string) string {
 
 type parser struct {
 	emit    func(Event)
+	abort   func(reason string) // optional sandbox guard
 	sawText bool
 	plain   strings.Builder // fallback when lines are not JSON
 	tools   map[string]string
 }
+
+func (p *parser) fail(reason string) {
+	if p.abort != nil {
+		p.abort(reason)
+	}
+}
+
+// Envelopes seen in the wild:
+//   V2: {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":..,"update":{...}}}
+//   V3: {"type":"sessionUpdate","data":{"sessionId":..,"update":{...}}}
+//       {"type":"runStarted","data":{...}}  {"type":"runFinished","data":{"status":"success","finalText":"..."}}
 
 // line handles one stdout line: JSON (ACP event) or plain text fallback.
 func (p *parser) line(raw string) {
@@ -360,9 +507,28 @@ func (p *parser) flush() {}
 // handle accepts both JSON-RPC envelopes ({"method":"session/update","params":{...}})
 // and bare event objects, and reads the ACP "update" payload from either.
 func (p *parser) handle(msg map[string]any) {
+	if t, _ := msg["type"].(string); t == "runFinished" {
+		data, _ := msg["data"].(map[string]any)
+		if sid, ok := data["sessionId"].(string); ok && sid != "" {
+			p.emit(Event{Type: "session", SessionID: sid})
+		}
+		status, _ := data["status"].(string)
+		if ft, ok := data["finalText"].(string); ok && ft != "" && !p.sawText {
+			// Chunks were not streamed (or not recognised): fall back to the final answer.
+			p.sawText = true
+			p.emit(Event{Type: "text", Text: ft})
+		}
+		if status != "" && status != "success" && !p.sawText {
+			reason, _ := data["stopReason"].(string)
+			p.emit(Event{Type: "error", Text: strings.TrimSpace("run " + status + " " + reason)})
+		}
+		return
+	}
 	var params map[string]any
 	if pm, ok := msg["params"].(map[string]any); ok {
 		params = pm
+	} else if dm, ok := msg["data"].(map[string]any); ok {
+		params = dm
 	} else {
 		params = msg
 	}
@@ -409,6 +575,9 @@ func (p *parser) handle(msg map[string]any) {
 		id, _ := update["toolCallId"].(string)
 		title, _ := update["title"].(string)
 		status, _ := update["status"].(string)
+		if !IsAllowedTool(title) {
+			p.fail(fmt.Sprintf("the model tried to call %q, which is outside the sqlmcp tool set", title))
+		}
 		if p.tools == nil {
 			p.tools = map[string]string{}
 		}
@@ -432,7 +601,40 @@ func (p *parser) handle(msg map[string]any) {
 			ev.Input = in
 		}
 		p.emit(ev)
-	case "user_message_chunk", "config_option_update", "available_commands_update", "current_mode_update", "session_info_update":
+	case "session_info_update":
+		// Mostly telemetry, but Kiro reports non-fatal problems here (e.g. an MCP server that failed to start).
+		if meta, ok := update["_meta"].(map[string]any); ok {
+			if k, ok := meta["kiro"].(map[string]any); ok {
+				if de, ok := k["displayError"].(map[string]any); ok {
+					if m, ok := de["message"].(string); ok && m != "" {
+						p.emit(Event{Type: "log", Text: "kiro: " + m})
+					}
+				}
+			}
+		}
+	case "config_option_update":
+		// V3 reports the selected agent as the "mode" option. If our agent is not even offered,
+		// Kiro rejected the agent file and is running the default agent.
+		if opts, ok := update["configOptions"].([]any); ok {
+			for _, o := range opts {
+				om, _ := o.(map[string]any)
+				if om["id"] != "mode" {
+					continue
+				}
+				offered := false
+				if list, ok := om["options"].([]any); ok {
+					for _, it := range list {
+						if m, ok := it.(map[string]any); ok && m["value"] == AgentName {
+							offered = true
+						}
+					}
+				}
+				if !offered {
+					p.fail("Kiro is not running the sqlmcp agent (mode " + fmt.Sprint(om["currentValue"]) + "); the agent file was rejected")
+				}
+			}
+		}
+	case "user_message_chunk", "available_commands_update", "current_mode_update":
 		// noise for our purposes
 	default:
 		if kind != "" {

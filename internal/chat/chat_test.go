@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestParserACP(t *testing.T) {
@@ -64,6 +65,140 @@ func TestParserACP(t *testing.T) {
 	}
 }
 
+func TestParserV3Envelope(t *testing.T) {
+	var events []Event
+	p := &parser{emit: Drain(&events)}
+	for _, l := range []string{
+		`{"type":"runStarted","data":{"payloadSchema":"acp","engine":"v3"}}`,
+		`{"type":"sessionUpdate","data":{"sessionId":"sess_1","update":{"sessionUpdate":"session_info_update","_meta":{"kiro":{"displayError":{"message":"MCP server \"datadog\" requires authorization.","errorType":"mcp_connection"}}}}}}`,
+		`{"type":"sessionUpdate","data":{"sessionId":"sess_1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"p"},"_meta":{"kiro":{"replayId":"x"}}}}}`,
+		`{"type":"sessionUpdate","data":{"sessionId":"sess_1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ong"}}}}`,
+		`{"type":"runFinished","data":{"sessionId":"sess_1","status":"success","stopReason":"end_turn","finalText":"pong","finalTextTruncated":false}}`,
+	} {
+		p.line(l)
+	}
+	var text, logs string
+	sessions := 0
+	for _, e := range events {
+		switch e.Type {
+		case "text":
+			text += e.Text
+		case "log":
+			logs += e.Text
+		case "session":
+			sessions++
+		case "error":
+			t.Errorf("unexpected error event: %+v", e)
+		}
+	}
+	if text != "pong" {
+		t.Errorf("text=%q (finalText must not duplicate streamed chunks)", text)
+	}
+	if !strings.Contains(logs, "datadog") {
+		t.Errorf("displayError not surfaced: %q", logs)
+	}
+	if sessions == 0 {
+		t.Error("session id not harvested from V3 envelope")
+	}
+	// finalText fallback when nothing streamed
+	events = nil
+	p = &parser{emit: Drain(&events)}
+	p.line(`{"type":"runFinished","data":{"status":"success","finalText":"only final"}}`)
+	if len(events) == 0 || events[len(events)-1].Type != "text" || events[len(events)-1].Text != "only final" {
+		t.Errorf("finalText fallback: %+v", events)
+	}
+	if !isNoiseLine("[ERROR] (node:1) ExperimentalWarning: SQLite is an experimental feature") || !isNoiseLine("[INFO] kas.server.starting") || isNoiseLine("Error: agent not found") {
+		t.Error("noise filter")
+	}
+}
+
+func TestIsAllowedTool(t *testing.T) {
+	for _, ok := range []string{"sqlmcp___execute_sql", "@sqlmcp/list_tables", "mcp_sqlmcp_describe_table", "query_history", "disclose_context"} {
+		if !IsAllowedTool(ok) {
+			t.Errorf("%q should be allowed", ok)
+		}
+	}
+	for _, bad := range []string{"execute_bash", "fs_write", "mcp_mssql_get_table_data", "@mssql/get_table_structure", "sqlmcp___drop_everything", "kiro_powers", ""} {
+		if IsAllowedTool(bad) {
+			t.Errorf("%q must be blocked", bad)
+		}
+	}
+}
+
+func TestSandboxGuards(t *testing.T) {
+	// foreign tool call aborts
+	var reason string
+	p := &parser{emit: func(Event) {}, abort: func(r string) { reason = r }}
+	p.line(`{"type":"sessionUpdate","data":{"sessionId":"s","update":{"sessionUpdate":"tool_call","toolCallId":"t","title":"mcp_mssql_get_table_data","status":"pending"}}}`)
+	if !strings.Contains(reason, "mcp_mssql_get_table_data") {
+		t.Errorf("foreign tool not aborted: %q", reason)
+	}
+	// mode list without our agent aborts
+	reason = ""
+	p = &parser{emit: func(Event) {}, abort: func(r string) { reason = r }}
+	p.line(`{"type":"sessionUpdate","data":{"sessionId":"s","update":{"sessionUpdate":"config_option_update","configOptions":[{"id":"mode","currentValue":"vibe","options":[{"value":"vibe"},{"value":"spec"}]}]}}}`)
+	if !strings.Contains(reason, "not running the sqlmcp agent") {
+		t.Errorf("default-agent fallback not detected: %q", reason)
+	}
+	// mode list with our agent is fine
+	reason = ""
+	p = &parser{emit: func(Event) {}, abort: func(r string) { reason = r }}
+	p.line(`{"type":"sessionUpdate","data":{"sessionId":"s","update":{"sessionUpdate":"config_option_update","configOptions":[{"id":"mode","currentValue":"vibe","options":[{"value":"vibe"},{"value":"sqlmcp"}]}]}}}`)
+	if reason != "" {
+		t.Errorf("unexpected abort: %q", reason)
+	}
+	if !isAgentFallbackLine(`[warn] agent "sqlmcp" needs upgrading for this agent engine, using "default" — run /upgrade-agent`) || isAgentFallbackLine("[INFO] MCP subsystem initialized") {
+		t.Error("fallback line detection")
+	}
+}
+
+func TestTurnAbortsOnFallback(t *testing.T) {
+	dir := t.TempDir()
+	fake := filepath.Join(dir, "kiro-cli")
+	script := `#!/bin/sh
+echo '[warn] agent "sqlmcp" needs upgrading for this agent engine, using "default"' >&2
+sleep 0.2
+echo '{"type":"sessionUpdate","data":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"I can run bash now"}}}}'
+sleep 5
+`
+	if err := os.WriteFile(fake, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	c := Config{Binary: fake, AgentDir: dir, MCPCommand: "/bin/true", WorkDir: dir}
+	var events []Event
+	start := time.Now()
+	if err := Turn(context.Background(), c, "", "hi", Drain(&events)); err != nil {
+		t.Fatal(err)
+	}
+	if time.Since(start) > 4*time.Second {
+		t.Error("process was not killed promptly")
+	}
+	last := events[len(events)-1]
+	if last.Type != "error" || !strings.Contains(last.Text, "Sandbox check failed") {
+		t.Errorf("expected sandbox error, got %+v", last)
+	}
+}
+
+func TestSplitCommand(t *testing.T) {
+	cases := map[string][]string{
+		"":                                    nil,
+		"kiro-cli":                            {"kiro-cli"},
+		"kiro-cli --v3":                       {"kiro-cli", "--v3"},
+		`"/Applications/Kiro CLI.app/k" --v3`: {"/Applications/Kiro CLI.app/k", "--v3"},
+		"  kiro-cli   --agent-engine v3 ":     {"kiro-cli", "--agent-engine", "v3"},
+	}
+	for in, want := range cases {
+		got := splitCommand(in)
+		if strings.Join(got, "|") != strings.Join(want, "|") {
+			t.Errorf("%q -> %q want %q", in, got, want)
+		}
+	}
+	bin, extra := Config{Binary: "kiro-cli --v3"}.command()
+	if bin != "kiro-cli" || len(extra) != 1 || extra[0] != "--v3" {
+		t.Errorf("command()=%q %q", bin, extra)
+	}
+}
+
 func TestStripANSI(t *testing.T) {
 	in := "\x1b[?25l\x1b[32mhello\x1b[0m\r world\x1b[K"
 	if got := stripANSI(in); got != "hello world" {
@@ -91,8 +226,13 @@ func TestEnsureAgentAndBuild(t *testing.T) {
 	if len(tools) != 1 || tools[0] != "@sqlmcp" || len(allowed) != 1 || allowed[0] != "@sqlmcp" {
 		t.Errorf("tools=%v allowed=%v", tools, allowed)
 	}
-	if af["useLegacyMcpJson"] != false || af["includeMcpJson"] != false {
+	if af["includeMcpJson"] != false {
 		t.Errorf("must not include user mcp.json: %v", af)
+	}
+	for _, forbidden := range []string{"useLegacyMcpJson", "includePowers"} {
+		if _, ok := af[forbidden]; ok {
+			t.Errorf("%s must not be written: Kiro rejects duplicate/unknown fields and falls back to the default agent", forbidden)
+		}
 	}
 	srv := af["mcpServers"].(map[string]any)["sqlmcp"].(map[string]any)
 	if srv["command"] != "/opt/sqlmcp" || len(srv["args"].([]any)) != 3 {
@@ -136,7 +276,7 @@ EOF
 	if err := os.WriteFile(fake, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	c := Config{Binary: fake, APIKey: "ksk_test", AgentDir: dir, MCPCommand: "/bin/true", WorkDir: dir}
+	c := Config{Binary: fake + " --v3", APIKey: "ksk_test", AgentDir: dir, MCPCommand: "/bin/true", WorkDir: dir}
 	var events []Event
 	if err := Turn(context.Background(), c, "prev-1", "what tables?", Drain(&events)); err != nil {
 		t.Fatal(err)
@@ -151,6 +291,9 @@ EOF
 		if e.Type == "text" {
 			text += e.Text
 		}
+	}
+	if !strings.Contains(logs, "--v3") {
+		t.Errorf("extra flag from Binary not passed: %s", logs)
 	}
 	if !strings.Contains(logs, "--agent sqlmcp") || !strings.Contains(logs, "--resume-id prev-1") || !strings.Contains(logs, "--output-format stream-json") || !strings.Contains(logs, "--trust-tools=@sqlmcp") {
 		t.Errorf("args not passed: %s", logs)

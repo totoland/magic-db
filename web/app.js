@@ -1037,6 +1037,39 @@ function applySidebarHidden() {
 }
 $("toggleSidebar").onclick = () => { state.sidebarHidden = !state.sidebarHidden; applySidebarHidden(); };
 
+// ---- generic edge-drag resizer (sidebar grows right, chat dock grows left) ----
+function makeResizer({ handle, panel, key, min, max, def, grow }) {
+  const apply = (w) => {
+    w = Math.max(min, Math.min(max, Math.round(w)));
+    panel.style.setProperty(`--${key}-w`, w + "px");
+    return w;
+  };
+  let width = apply(lsGet(key + "Width", def));
+  let startX = 0, startW = 0;
+  const onMove = (e) => { width = apply(startW + (e.clientX - startX) * grow); };
+  const onUp = () => {
+    document.removeEventListener("pointermove", onMove);
+    document.removeEventListener("pointerup", onUp);
+    document.body.classList.remove("resizing");
+    panel.classList.add("transition-transform");
+    lsSet(key + "Width", width);
+    state.tabs.forEach((t) => t.editor?.refresh());
+  };
+  handle.addEventListener("pointerdown", (e) => {
+    if (window.innerWidth < 768) return;
+    e.preventDefault();
+    startX = e.clientX;
+    startW = panel.getBoundingClientRect().width;
+    panel.classList.remove("transition-transform"); // no width animation while dragging
+    document.body.classList.add("resizing");
+    document.addEventListener("pointermove", onMove);
+    document.addEventListener("pointerup", onUp);
+  });
+  handle.addEventListener("dblclick", () => { width = apply(def); lsSet(key + "Width", def); state.tabs.forEach((t) => t.editor?.refresh()); });
+}
+
+makeResizer({ handle: $("chatResizer"), panel: $("chatDock"), key: "chat", min: 300, max: 900, def: 416, grow: -1 });
+
 // ---- sidebar resize (desktop only) ----
 const SIDEBAR_MIN = 200, SIDEBAR_MAX = 720, SIDEBAR_DEFAULT = 320;
 function applySidebarWidth(w) {
@@ -1310,7 +1343,7 @@ function renderMarkdown(md) {
       i++;
       const code = buf.join("\n");
       const runnable = state.active && (lang === "sql" || lang === "" || lang === "redis" || lang === "json" || lang === "http");
-      out.push(`<div class="relative group"><pre><code>${escapeHtml(code)}</code></pre><div class="absolute top-1 right-1 hidden group-hover:flex gap-1"><button type="button" class="tb-btn !py-0 !px-1.5 code-copy" data-code="${escapeHtml(code)}">Copy</button>${runnable ? `<button type="button" class="tb-btn !py-0 !px-1.5 code-run" data-code="${escapeHtml(code)}">Open in tab</button>` : ""}</div></div>`);
+      out.push(`<div class="relative code-block"><pre><code>${escapeHtml(code)}</code></pre><div class="absolute top-1 right-1 flex gap-1 opacity-70 hover:opacity-100"><button type="button" class="tb-btn !py-0 !px-1.5 code-copy" data-code="${escapeHtml(code)}">Copy</button>${runnable ? `<button type="button" class="tb-btn !py-0 !px-1.5 code-run" data-code="${escapeHtml(code)}">Open in tab</button>` : ""}</div></div>`);
       continue;
     }
     if (/^\s*\|.*\|\s*$/.test(l) && i + 1 < lines.length && /^\s*\|[\s:|-]+\|\s*$/.test(lines[i + 1])) {
@@ -1344,7 +1377,8 @@ function toolCardHtml(ev) {
   const sql = ev.input && typeof ev.input === "object" ? ev.input.sql : "";
   const st = ev.status || "";
   const dot = { completed: "text-emerald-500", failed: "text-rose-400", error: "text-rose-400" }[st] || "text-amber-400";
-  return `<details class="tool-card" ${st === "failed" || st === "error" ? "open" : ""}>
+  const running = st !== "completed" && st !== "failed" && st !== "error";
+  return `<details class="tool-card ${running ? "running" : ""}" ${st === "failed" || st === "error" ? "open" : ""}>
     <summary><span class="${dot}">●</span><span class="font-mono text-zinc-300">${escapeHtml(name)}</span>${sql ? `<span class="font-mono text-zinc-500 truncate">${escapeHtml(String(sql).replace(/\s+/g, " ").slice(0, 60))}</span>` : ""}<span class="ml-auto text-zinc-500">${escapeHtml(st)}</span></summary>
     ${input ? `<pre><code>${escapeHtml(input.slice(0, 4000))}</code></pre>` : ""}${output ? `<pre><code>${escapeHtml(output.slice(0, 6000))}${output.length > 6000 ? "\n…" : ""}</code></pre>` : ""}
   </details>`;
@@ -1373,10 +1407,46 @@ function renderChatMessages() {
   box.scrollTop = box.scrollHeight;
 }
 
-function wireCodeButtons(root) {
-  root.querySelectorAll(".code-copy").forEach((b) => (b.onclick = () => navigator.clipboard?.writeText(b.dataset.code)));
-  root.querySelectorAll(".code-run").forEach((b) => (b.onclick = () => openSqlTab({ sql: b.dataset.code })));
+// Clipboard with a fallback for browsers/origins where navigator.clipboard is unavailable
+// (e.g. the app opened over a LAN address instead of localhost).
+async function copyText(text) {
+  try {
+    if (navigator.clipboard?.writeText) { await navigator.clipboard.writeText(text); return true; }
+  } catch {}
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text; ta.setAttribute("readonly", ""); ta.style.position = "fixed"; ta.style.opacity = "0";
+    document.body.appendChild(ta); ta.select();
+    const ok = document.execCommand("copy");
+    ta.remove();
+    return ok;
+  } catch { return false; }
 }
+
+function flashButton(b, text) {
+  const old = b.textContent;
+  b.textContent = text;
+  b.disabled = true;
+  setTimeout(() => { b.textContent = old; b.disabled = false; }, 1200);
+}
+
+// Code-block buttons are handled by delegation on the message list, so they work while a
+// reply is still streaming and after re-renders without re-attaching handlers.
+$("chatMessages").addEventListener("click", async (e) => {
+  const copy = e.target.closest(".code-copy");
+  if (copy) { e.preventDefault(); flashButton(copy, (await copyText(copy.dataset.code)) ? "Copied" : "Copy failed"); return; }
+  const run = e.target.closest(".code-run");
+  if (run) {
+    e.preventDefault();
+    if (!state.active) { flashButton(run, "Pick a connection first"); return; }
+    const tab = openSqlTab({ sql: run.dataset.code });
+    flashButton(run, "Opened");
+    if (window.innerWidth < 768) { state.chat.open = false; applyChatOpen(); }
+    setTimeout(() => tab?.editor?.focus(), 50);
+  }
+});
+
+function wireCodeButtons() { /* handled by delegation above */ }
 
 $("chatInput").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); $("chatForm").requestSubmit(); } });
 $("chatStop").onclick = () => state.chat.abort?.abort();
@@ -1395,14 +1465,36 @@ $("chatForm").addEventListener("submit", async (e) => {
   const box = $("chatMessages");
   const liveEl = document.createElement("div");
   liveEl.className = "chat-msg assistant";
-  liveEl.innerHTML = `<div class="tools"></div><div class="bubble cursor-blink"></div>`;
+  liveEl.innerHTML = `<div class="chat-working"><span class="dots"><i></i><i></i><i></i></span><span class="label">Thinking…</span><span class="elapsed"></span></div><div class="tools"></div><div class="bubble cursor-blink"></div>`;
   box.lastElementChild?.remove(); // replace static placeholder for the live message
   box.appendChild(liveEl);
   const bubble = liveEl.querySelector(".bubble"), tools = liveEl.querySelector(".tools");
-  const paint = () => { bubble.innerHTML = renderMarkdown(live.content) || `<span class="text-zinc-500">${live._events.length ? "Working…" : "Thinking…"}</span>`; tools.innerHTML = mergeToolEvents(live._events).map(toolCardHtml).join(""); box.scrollTop = box.scrollHeight; };
+  const working = liveEl.querySelector(".chat-working");
+  const label = working.querySelector(".label"), elapsed = working.querySelector(".elapsed");
+  const started = Date.now();
+  const ticker = setInterval(() => {
+    const s = Math.round((Date.now() - started) / 1000);
+    elapsed.textContent = s >= 60 ? `${Math.floor(s / 60)}m ${s % 60}s` : `${s}s`;
+  }, 250);
+  // Phase text follows the last thing the model did, so the wait is never silent.
+  const phase = () => {
+    if (live._thought && !live.content) return live._thought.replace(/\s+/g, " ").slice(0, 70);
+    const open = mergeToolEvents(live._events).filter((e) => e.status !== "completed" && e.status !== "failed" && e.status !== "error");
+    if (open.length) return `Running ${String(open[open.length - 1].title || "tool").replace(/^sqlmcp___|^@?sqlmcp\//, "")}…`;
+    if (live._events.length && !live.content) return "Reading results…";
+    if (live.content) return "Writing answer…";
+    return "Thinking…";
+  };
+  const paint = () => {
+    label.textContent = phase();
+    bubble.innerHTML = renderMarkdown(live.content) || `<div class="space-y-1.5 py-0.5"><div class="skeleton w-3/4"></div><div class="skeleton w-1/2"></div></div>`;
+    tools.innerHTML = mergeToolEvents(live._events).map(toolCardHtml).join("");
+    box.scrollTop = box.scrollHeight;
+  };
   paint();
   state.chat.streaming = true;
   $("chatSendBtn").disabled = true; $("chatStop").classList.remove("hidden");
+  $("chatSendBtn").innerHTML = `<span class="dots inline-flex gap-[3px]"><i class="w-[5px] h-[5px] rounded-full bg-white/80"></i></span>Working`;
   const ctrl = new AbortController(); state.chat.abort = ctrl;
   let errorText = "";
   try {
@@ -1420,9 +1512,10 @@ $("chatForm").addEventListener("submit", async (e) => {
         if (!line) continue;
         let ev; try { ev = JSON.parse(line.slice(6)); } catch { continue; }
         if (ev.type === "text") live.content += ev.text;
+        else if (ev.type === "thought") live._thought = ev.text;
         else if (ev.type === "tool_call" || ev.type === "tool_result") live._events.push(ev);
         else if (ev.type === "error") errorText = ev.text;
-        else if (ev.type === "log" && /error|denied|not logged|failed/i.test(ev.text) && !live.content) errorText = errorText || ev.text;
+        else if (ev.type === "log") { live._logs = live._logs || []; live._logs.push(ev.text); }
         paint();
       }
     }
@@ -1430,10 +1523,14 @@ $("chatForm").addEventListener("submit", async (e) => {
     if (err.name !== "AbortError") errorText = err.message; else errorText = live.content ? "" : "Stopped.";
   } finally {
     state.chat.streaming = false; state.chat.abort = null;
+    clearInterval(ticker);
+    working.remove();
     $("chatSendBtn").disabled = false; $("chatStop").classList.add("hidden");
+    $("chatSendBtn").innerHTML = `${icon("paper-airplane", "w-3.5 h-3.5")}Send`;
     bubble.classList.remove("cursor-blink");
   }
   if (errorText) { live.content = (live.content ? live.content + "\n\n" : "") + "⚠️ " + errorText; }
+  else if (!live.content && !live._events.length) { live.content = "⚠️ The assistant returned no answer." + (live._logs?.length ? "\n\n```\n" + live._logs.slice(-6).join("\n") + "\n```" : ""); }
   live.events = JSON.stringify(live._events);
   paint();
   wireCodeButtons(liveEl);
