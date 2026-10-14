@@ -16,19 +16,23 @@ import (
 )
 
 type Connection struct {
-	ID        string    `json:"id"`
-	Name      string    `json:"name"`
-	Driver    string    `json:"driver"`
-	Host      string    `json:"host,omitempty"`
-	Port      int       `json:"port,omitempty"`
-	User      string    `json:"user,omitempty"`
-	Password  string    `json:"password,omitempty"`
-	Database  string    `json:"database,omitempty"`
-	DSN       string    `json:"dsn,omitempty"`
-	ReadOnly  bool      `json:"readOnly"`
-	Color     string    `json:"color,omitempty"`
-	CreatedAt time.Time `json:"createdAt"`
-	UpdatedAt time.Time `json:"updatedAt"`
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Driver   string `json:"driver"`
+	Host     string `json:"host,omitempty"`
+	Port     int    `json:"port,omitempty"`
+	User     string `json:"user,omitempty"`
+	Password string `json:"password,omitempty"`
+	Database string `json:"database,omitempty"`
+	DSN      string `json:"dsn,omitempty"`
+	ReadOnly bool   `json:"readOnly"`
+	Color    string `json:"color,omitempty"`
+	// Tags label a connection for humans and for the AI assistant, e.g. ["QRGW","UAT"].
+	Tags []string `json:"tags"`
+	// DashboardURL is the OpenSearch Dashboards base URL used to build "open this query" links.
+	DashboardURL string    `json:"dashboardUrl,omitempty"`
+	CreatedAt    time.Time `json:"createdAt"`
+	UpdatedAt    time.Time `json:"updatedAt"`
 }
 
 type HistoryEntry struct {
@@ -167,6 +171,11 @@ CREATE TABLE IF NOT EXISTS chat_messages (
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_chat_messages_thread ON chat_messages(thread_id, id);
+CREATE TABLE IF NOT EXISTS snippets (
+  id TEXT PRIMARY KEY,
+  text TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS saved_queries (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   connection_id TEXT,
@@ -179,7 +188,13 @@ CREATE TABLE IF NOT EXISTS saved_queries (
 	if err != nil {
 		return err
 	}
-	return s.addColumnIfMissing("connections", "color", "TEXT")
+	if err := s.addColumnIfMissing("connections", "color", "TEXT"); err != nil {
+		return err
+	}
+	if err := s.addColumnIfMissing("connections", "tags", "TEXT"); err != nil {
+		return err
+	}
+	return s.addColumnIfMissing("connections", "dashboard_url", "TEXT")
 }
 
 // addColumnIfMissing is the only migration mechanism: schema changes must be additive.
@@ -215,7 +230,7 @@ func newID() string {
 }
 
 func (s *Store) ListConnections() ([]Connection, error) {
-	rows, err := s.db.Query(`SELECT id,name,driver,host,port,user,password,database_name,dsn,read_only,color,created_at,updated_at FROM connections ORDER BY name`)
+	rows, err := s.db.Query(`SELECT id,name,driver,host,port,user,password,database_name,dsn,read_only,color,tags,dashboard_url,created_at,updated_at FROM connections ORDER BY name`)
 	if err != nil {
 		return nil, err
 	}
@@ -232,7 +247,7 @@ func (s *Store) ListConnections() ([]Connection, error) {
 }
 
 func (s *Store) GetConnection(id string) (Connection, error) {
-	row := s.db.QueryRow(`SELECT id,name,driver,host,port,user,password,database_name,dsn,read_only,color,created_at,updated_at FROM connections WHERE id=?`, id)
+	row := s.db.QueryRow(`SELECT id,name,driver,host,port,user,password,database_name,dsn,read_only,color,tags,dashboard_url,created_at,updated_at FROM connections WHERE id=?`, id)
 	return scanConn(row)
 }
 
@@ -258,18 +273,24 @@ func (s *Store) UpsertConnection(c Connection) (Connection, error) {
 	if !validDriver(c.Driver) {
 		return Connection{}, fmt.Errorf("unsupported driver %q", c.Driver)
 	}
+	c.Tags = NormalizeTags(c.Tags)
+	c.DashboardURL = strings.TrimRight(strings.TrimSpace(c.DashboardURL), "/")
+	if c.DashboardURL != "" && !strings.HasPrefix(c.DashboardURL, "http://") && !strings.HasPrefix(c.DashboardURL, "https://") {
+		return Connection{}, fmt.Errorf("dashboard URL must start with http:// or https://")
+	}
 	c.Color = strings.ToLower(strings.TrimSpace(c.Color))
 	if c.Color != "" && !validColor(c.Color) {
 		return Connection{}, fmt.Errorf("color must be a hex value like #3b82f6")
 	}
 	_, err := s.db.Exec(`
-INSERT INTO connections(id,name,driver,host,port,user,password,database_name,dsn,read_only,color,created_at,updated_at)
-VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+INSERT INTO connections(id,name,driver,host,port,user,password,database_name,dsn,read_only,color,tags,dashboard_url,created_at,updated_at)
+VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(id) DO UPDATE SET
   name=excluded.name, driver=excluded.driver, host=excluded.host, port=excluded.port,
   user=excluded.user, password=excluded.password, database_name=excluded.database_name,
-  dsn=excluded.dsn, read_only=excluded.read_only, color=excluded.color, updated_at=excluded.updated_at
-`, c.ID, c.Name, c.Driver, c.Host, c.Port, c.User, c.Password, c.Database, c.DSN, boolToInt(c.ReadOnly), c.Color,
+  dsn=excluded.dsn, read_only=excluded.read_only, color=excluded.color, tags=excluded.tags,
+  dashboard_url=excluded.dashboard_url, updated_at=excluded.updated_at
+`, c.ID, c.Name, c.Driver, c.Host, c.Port, c.User, c.Password, c.Database, c.DSN, boolToInt(c.ReadOnly), c.Color, strings.Join(c.Tags, ","), c.DashboardURL,
 		c.CreatedAt.Format(time.RFC3339Nano), c.UpdatedAt.Format(time.RFC3339Nano))
 	return c, err
 }
@@ -672,9 +693,57 @@ func scanThread(sc scanner) (ChatThread, error) {
 	return t, nil
 }
 
+// ---- snippets ----
+//
+// Requests parked for OpenSearch Dashboards "load_from" links. Persisted so a link keeps
+// working after the app restarts; pruned after snippetKeep.
+const snippetKeep = 30 * 24 * time.Hour
+
+func (s *Store) AddSnippet(id, text string) error {
+	if _, err := s.db.Exec(`DELETE FROM snippets WHERE created_at < ?`, time.Now().UTC().Add(-snippetKeep).Format(time.RFC3339Nano)); err != nil {
+		return err
+	}
+	_, err := s.db.Exec(`INSERT INTO snippets(id,text,created_at) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET text=excluded.text, created_at=excluded.created_at`,
+		id, text, time.Now().UTC().Format(time.RFC3339Nano))
+	return err
+}
+
+func (s *Store) GetSnippet(id string) (string, error) {
+	var text string
+	err := s.db.QueryRow(`SELECT text FROM snippets WHERE id=?`, id).Scan(&text)
+	return text, err
+}
+
 func PublicConnection(c Connection) Connection {
 	c.Password = ""
 	return c
+}
+
+// NormalizeTags trims, drops empties, caps length/count and removes case-insensitive
+// duplicates while keeping the casing the user typed.
+func NormalizeTags(in []string) []string {
+	out := []string{}
+	seen := map[string]bool{}
+	for _, t := range in {
+		t = strings.Join(strings.Fields(strings.TrimSpace(t)), " ")
+		if t == "" {
+			continue
+		}
+		if len(t) > 40 {
+			t = t[:40]
+		}
+		t = strings.ReplaceAll(t, ",", "")
+		key := strings.ToLower(t)
+		if t == "" || seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, t)
+		if len(out) >= 12 {
+			break
+		}
+	}
+	return out
 }
 
 func validColor(c string) bool {
@@ -713,9 +782,9 @@ func scanConn(sc scanner) (Connection, error) {
 	var c Connection
 	var created, updated string
 	var port sql.NullInt64
-	var host, user, password, database, dsn, color sql.NullString
+	var host, user, password, database, dsn, color, tags, dash sql.NullString
 	var ro int
-	if err := sc.Scan(&c.ID, &c.Name, &c.Driver, &host, &port, &user, &password, &database, &dsn, &ro, &color, &created, &updated); err != nil {
+	if err := sc.Scan(&c.ID, &c.Name, &c.Driver, &host, &port, &user, &password, &database, &dsn, &ro, &color, &tags, &dash, &created, &updated); err != nil {
 		return Connection{}, err
 	}
 	c.Host = host.String
@@ -724,6 +793,8 @@ func scanConn(sc scanner) (Connection, error) {
 	c.Database = database.String
 	c.DSN = dsn.String
 	c.Color = color.String
+	c.Tags = NormalizeTags(strings.Split(tags.String, ","))
+	c.DashboardURL = dash.String
 	if port.Valid {
 		c.Port = int(port.Int64)
 	}

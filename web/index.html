@@ -161,6 +161,15 @@
         <label class="block text-xs text-zinc-400">Password<input name="password" type="password" placeholder="unchanged if blank" class="mt-1 w-full rounded-lg bg-ink-950 border border-zinc-700 px-3 py-2 text-sm text-zinc-100" /></label>
       </div>
       <label class="block text-xs text-zinc-400">DSN override<input name="dsn" id="dsnInput" placeholder="optional full DSN" class="mt-1 w-full rounded-lg bg-ink-950 border border-zinc-700 px-3 py-2 text-sm text-zinc-100" /></label>
+      <label class="block text-xs text-zinc-400 hidden" id="dashField">Dashboards URL
+        <input name="dashboardUrl" id="connDashboard" class="mt-1 w-full rounded-lg bg-ink-950 border border-zinc-700 px-3 py-2 text-sm text-zinc-100" placeholder="auto: https://host/_dashboards" autocomplete="off" />
+        <span class="mt-1 block text-zinc-500">Used for “Open in Dashboards” links on queries. Leave empty to guess from the host (AWS domains use <span class="font-mono">/_dashboards</span>, self-hosted usually port 5601).</span>
+      </label>
+      <label class="block text-xs text-zinc-400">Tags
+        <input name="tags" id="connTags" class="mt-1 w-full rounded-lg bg-ink-950 border border-zinc-700 px-3 py-2 text-sm text-zinc-100" placeholder="QRGW, UAT" autocomplete="off" />
+        <span class="mt-1 block text-zinc-500">Comma separated. The AI assistant matches your words against these, so tag environments and systems: <span class="font-mono text-zinc-400">QRGW, UAT, PROD</span>.</span>
+        <span id="connTagPreview" class="mt-1 flex flex-wrap gap-1"></span>
+      </label>
       <fieldset>
         <legend class="text-xs text-zinc-400 mb-1.5">Color</legend>
         <div id="colorSwatches" class="flex flex-wrap gap-2"></div>

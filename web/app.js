@@ -11,7 +11,7 @@ const DRIVERS = {
   mysql:      { kind: "sql",    port: "3306", host: "Host", hostPh: "127.0.0.1", db: "Database", dsn: "user:pass@tcp(host:3306)/db?parseTime=true", query: "SQL", cm: "text/x-mysql" },
   mssql:      { kind: "sql",    port: "1433", host: "Host", hostPh: "127.0.0.1", db: "Database", dsn: "sqlserver://user:pass@host:1433?database=db", query: "SQL", cm: "text/x-mssql" },
   redis:      { kind: "kv",     port: "6379", host: "Host", hostPh: "127.0.0.1", db: "DB index (default 0)", dsn: "redis://user:pass@host:6379/0  (rediss:// for TLS)", query: "CMD", cm: null },
-  opensearch: { kind: "search", port: "9200", host: "Host or URL", hostPh: "127.0.0.1 or https://search.example.com", db: null, dsn: "https://user:pass@host:9200?insecure=1", query: "REST", cm: { name: "javascript", json: true } },
+  opensearch: { kind: "search", port: "9200", host: "Host or URL", hostPh: "127.0.0.1 or https://search.example.com", db: null, dsn: "https://user:pass@host:9200?insecure=1", query: "REST", cm: { name: "javascript", json: true }, dashboards: true },
   obkv:       { kind: "obkv",   port: "2885", host: "ODP host (RPC)", hostPh: "127.0.0.1", db: "Database", user: "user@tenant#cluster", dsn: "odp://host:2885/db?sqlport=2883  or  http://config-server/services?...&obkv_sys_user=root&obkv_sys_password=…&sqlhost=…&sqlport=2881", query: "OBKV", cm: "text/x-mysql" },
 };
 const driverMeta = (d) => DRIVERS[d] || DRIVERS.postgres;
@@ -79,6 +79,7 @@ const ICONS = {
   "clock": "M12 6v6h4.5m4.5 0a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z",
   "check": "m4.5 12.75 6 6 9-13.5",
   "key": "M15.75 5.25a3 3 0 0 1 3 3m3 0a6 6 0 0 1-7.029 5.912c-.563-.097-1.159.026-1.563.43L10.5 17.25H8.25v2.25H6v2.25H2.25v-2.818c0-.597.237-1.17.659-1.591l6.499-6.499c.404-.404.527-1 .43-1.563A6 6 0 1 1 21.75 8.25Z",
+  "arrow-top-right-on-square": "M13.5 6H5.25A2.25 2.25 0 0 0 3 8.25v10.5A2.25 2.25 0 0 0 5.25 21h10.5A2.25 2.25 0 0 0 18 18.75V10.5m-10.5 6L21 3m0 0h-5.25M21 3v5.25",
   "sparkles": "M9.813 15.904 9 18.75l-.813-2.846a4.5 4.5 0 0 0-3.09-3.09L2.25 12l2.846-.813a4.5 4.5 0 0 0 3.09-3.09L9 5.25l.813 2.846a4.5 4.5 0 0 0 3.09 3.09L15.75 12l-2.846.813a4.5 4.5 0 0 0-3.09 3.09ZM18.259 8.715 18 9.75l-.259-1.035a3.375 3.375 0 0 0-2.455-2.456L14.25 6l1.036-.259a3.375 3.375 0 0 0 2.455-2.456L18 2.25l.259 1.035a3.375 3.375 0 0 0 2.456 2.456L21.75 6l-1.035.259a3.375 3.375 0 0 0-2.456 2.456Z",
   "paper-airplane": "M6 12 3.269 3.125A59.769 59.769 0 0 1 21.485 12 59.768 59.768 0 0 1 3.27 20.875L5.999 12Zm0 0h7.5",
   "arrow-up-on-square": "M9 8.25H7.5a2.25 2.25 0 0 0-2.25 2.25v9a2.25 2.25 0 0 0 2.25 2.25h9a2.25 2.25 0 0 0 2.25-2.25v-9a2.25 2.25 0 0 0-2.25-2.25H15m0-3-3-3m0 0-3 3m3-3V15",
@@ -161,6 +162,9 @@ function f2glob(f, ns) {
 
 function isView(t) { return /view|alias/i.test(t.type || ""); }
 
+function tagChips(tags, cls = "") { return (tags || []).map((t) => `<span class="tag ${cls}">${escapeHtml(t)}</span>`).join(""); }
+function connSearchText(c) { return [c.name, c.driver, ...(c.tags || [])].join(" "); }
+
 // Sidebar grouping per item type; order is the display order.
 const GROUP_ORDER = ["Tables", "Views", "Keyspace", "Key namespaces", "Indices", "Aliases"];
 function groupOf(t) {
@@ -217,11 +221,11 @@ async function loadConns() {
 }
 
 function renderRail() {
-  const item = (c) => `<button type="button" class="rail-btn ${state.active?.id === c.id ? "active" : ""} ${c.color ? "colored" : ""}" ${c.color ? `style="--conn-color:${escapeHtml(c.color)}"` : ""} data-id="${c.id}" title="${escapeHtml(c.name)} (${escapeHtml(c.driver)}${c.readOnly ? ", read-only" : ""})">${escapeHtml(c.name.slice(0, 2).toUpperCase())}</button>`;
+  const item = (c) => `<button type="button" class="rail-btn ${state.active?.id === c.id ? "active" : ""} ${c.color ? "colored" : ""}" ${c.color ? `style="--conn-color:${escapeHtml(c.color)}"` : ""} data-id="${c.id}" title="${escapeHtml(c.name)} (${escapeHtml(c.driver)}${c.readOnly ? ", read-only" : ""})${c.tags?.length ? " · " + escapeHtml(c.tags.join(", ")) : ""}">${escapeHtml(c.name.slice(0, 2).toUpperCase())}</button>`;
   $("railConns").innerHTML = state.connections.map(item).join("");
   $("railConns").querySelectorAll("button").forEach((el) => (el.onclick = () => selectConn(el.dataset.id)));
   $("mobileConns").innerHTML = `<div class="px-2 pb-1 text-[11px] uppercase tracking-wider text-zinc-500">Connections</div>` +
-    state.connections.map((c) => `<button type="button" class="tree-item ${state.active?.id === c.id ? "active" : ""}" data-id="${c.id}"><span class="inline-block w-2.5 h-2.5 rounded-full shrink-0" style="background:${escapeHtml(c.color || "transparent")};${c.color ? "" : "border:1px solid rgb(var(--zinc-600))"}"></span><span class="truncate">${escapeHtml(c.name)}</span><span class="ml-auto text-zinc-500 text-[11px]">${escapeHtml(c.driver)}${c.readOnly ? " · RO" : ""}</span></button>`).join("") +
+    state.connections.map((c) => `<button type="button" class="tree-item ${state.active?.id === c.id ? "active" : ""}" data-id="${c.id}"><span class="inline-block w-2.5 h-2.5 rounded-full shrink-0" style="background:${escapeHtml(c.color || "transparent")};${c.color ? "" : "border:1px solid rgb(var(--zinc-600))"}"></span><span class="truncate">${escapeHtml(c.name)}</span><span class="flex gap-1 shrink-0">${tagChips(c.tags)}</span><span class="ml-auto text-zinc-500 text-[11px]">${escapeHtml(c.driver)}${c.readOnly ? " · RO" : ""}</span></button>`).join("") +
     `<button type="button" class="tree-item text-blue-400" id="mobileNewConn">${icon("plus")}<span>New connection</span></button>`;
   $("mobileConns").querySelectorAll("button[data-id]").forEach((el) => (el.onclick = () => { selectConn(el.dataset.id); closeSidebar(); }));
   $("mobileNewConn").onclick = () => openConnDialog();
@@ -287,7 +291,7 @@ function renderConnPill() {
   const tab = currentTab();
   if (tab?.type === "table") parts.push(`${tab.schema ? tab.schema + "." : ""}${tab.name}`);
   else if (tab?.type === "sql") parts.push(tab.title);
-  $("connPill").innerHTML = `${escapeHtml(parts.join(" : "))}${c.readOnly ? ' <span class="opacity-60">· read-only</span>' : ""}`;
+  $("connPill").innerHTML = `${escapeHtml(parts.join(" : "))}${c.tags?.length ? ` <span class="inline-flex gap-1 align-middle ml-1">${tagChips(c.tags)}</span>` : ""}${c.readOnly ? ' <span class="opacity-60">· read-only</span>' : ""}`;
 }
 
 function renderSchemaSelect() {
@@ -487,6 +491,7 @@ function buildTablePanel(tab) {
         <button type="button" class="tb-btn tp-columns-btn">${icon("view-columns", "w-3.5 h-3.5")}Columns</button>
         <button type="button" class="tb-btn tp-export-btn">${icon("arrow-down-tray", "w-3.5 h-3.5")}Export</button>
         <button type="button" class="tb-btn tp-sql-btn" title="Open as query">${icon("code-bracket", "w-3.5 h-3.5")}${driverMeta(state.active?.driver).query}</button>
+        ${activeKind() === "search" ? `<button type="button" class="tb-btn icon tp-dash-btn" title="Open this query in OpenSearch Dashboards">${icon("arrow-top-right-on-square")}</button>` : ""}
         <button type="button" class="tb-btn icon tp-detail-btn" title="Toggle record detail panel">${icon("information-circle")}</button>
         <select class="tb-input tp-limit">${LIMITS.map((l) => `<option value="${l}" ${l === tab.limit ? "selected" : ""}>${l}</option>`).join("")}</select>
         <button type="button" class="tb-btn icon tp-prev" title="Previous page">${icon("chevron-left")}</button>
@@ -500,6 +505,7 @@ function buildTablePanel(tab) {
   q(".tp-columns-btn").onclick = (e) => columnsPopover(tab, e.currentTarget);
   q(".tp-export-btn").onclick = (e) => exportPopover(tab, e.currentTarget);
   q(".tp-sql-btn").onclick = () => openSqlTab({ sql: browseSql(tab) });
+  if (q(".tp-dash-btn")) q(".tp-dash-btn").onclick = (e) => openInDashboards(browseSql(tab), state.active, e.currentTarget);
   wireDetail(tab);
   q(".tp-limit").onchange = (e) => { tab.limit = Number(e.target.value); tab.offset = 0; loadRows(tab); };
   q(".tp-prev").onclick = () => { tab.offset = Math.max(0, tab.offset - tab.limit); loadRows(tab); };
@@ -834,6 +840,7 @@ function openSqlTab({ sql = "", title, savedId } = {}) {
         </label>
         <button type="button" class="tb-btn sq-save">${icon("bookmark", "w-3.5 h-3.5")}Save</button>
         <button type="button" class="tb-btn sq-export">${icon("arrow-down-tray", "w-3.5 h-3.5")}Export</button>
+        ${kindOf(state.active.driver) === "search" ? `<button type="button" class="tb-btn sq-dash" title="Open this request in OpenSearch Dashboards">${icon("arrow-top-right-on-square", "w-3.5 h-3.5")}Dashboards</button>` : ""}
         <button type="button" class="tb-btn icon tp-detail-btn" title="Show record detail panel">${icon("information-circle")}</button>
         <button type="button" class="inline-flex items-center gap-1 rounded-lg bg-blue-600 hover:bg-blue-500 text-white px-3 py-1 font-medium sq-run" title="⌘⏎">${icon("play", "w-3.5 h-3.5")}Run</button>
       </div>
@@ -867,6 +874,7 @@ function openSqlTab({ sql = "", title, savedId } = {}) {
   q(".sq-run").onclick = () => runSql(tab);
   q(".sq-save").onclick = () => saveQueryDialog(tab);
   q(".sq-export").onclick = (e) => exportPopover(tab, e.currentTarget);
+  if (q(".sq-dash")) q(".sq-dash").onclick = (e) => openInDashboards(tab.editor.getSelection() || tab.editor.getValue(), state.active, e.currentTarget);
   wireDetail(tab);
   activateTab(tab.id);
   return tab;
@@ -942,7 +950,10 @@ function openConnDialog(c) {
     form.id.value = c.id; form.name.value = c.name; form.driver.value = c.driver; form.host.value = c.host || "";
     form.port.value = c.port || ""; form.user.value = c.user || ""; form.database.value = c.database || ""; form.dsn.value = c.dsn || "";
     form.readOnly.checked = !!c.readOnly;
+    form.tags.value = (c.tags || []).join(", ");
+    form.dashboardUrl.value = c.dashboardUrl || "";
   } else form.readOnly.checked = true;
+  renderTagPreview();
   applyDriverForm();
   $("connDialog").showModal();
 }
@@ -958,6 +969,7 @@ function applyDriverForm() {
   if (m.db) $("lblDb").textContent = m.db;
   $("dsnInput").placeholder = m.dsn;
   form.user.placeholder = m.user || "";
+  $("dashField").classList.toggle("hidden", !m.dashboards);
 }
 $("connForm").driver.addEventListener("change", applyDriverForm);
 
@@ -975,8 +987,55 @@ function connectionFromForm() {
     id: fd.get("id") || "", name: fd.get("name"), driver: fd.get("driver"), host: fd.get("host"), port: Number(fd.get("port") || 0),
     user: fd.get("user"), password: fd.get("password"), database: fd.get("database"), dsn: fd.get("dsn"), readOnly: fd.has("readOnly"),
     color: fd.get("color") || "",
+    tags: String(fd.get("tags") || "").split(",").map((t) => t.trim()).filter(Boolean),
+    dashboardUrl: String(fd.get("dashboardUrl") || "").trim(),
   };
 }
+
+// ---------- OpenSearch Dashboards links ----------
+
+// dashboardsBase returns the configured Dashboards URL, or a guess from the host:
+// AWS managed domains serve Dashboards at <endpoint>/_dashboards, self-hosted at :5601.
+function dashboardsBase(c) {
+  if (!c || kindOf(c.driver) !== "search") return "";
+  if (c.dashboardUrl) return c.dashboardUrl.replace(/\/+$/, "");
+  let host = (c.host || "").trim();
+  if (!host) return "";
+  if (!/^https?:\/\//i.test(host)) host = (c.port === 443 ? "https://" : "http://") + host;
+  let u;
+  try { u = new URL(host); } catch { return ""; }
+  if (/\.(es|aoss)\.amazonaws\.com$/i.test(u.hostname)) return `${u.protocol}//${u.host}/_dashboards`;
+  if (!u.port && c.port && c.port !== 443 && c.port !== 80) u.port = String(c.port);
+  if (u.port === "9200" || u.port === "9243") u.port = "5601";
+  return `${u.protocol}//${u.host}`.replace(/\/+$/, "");
+}
+
+// A code block is an OpenSearch request when it starts with a REST verb + path.
+const OS_REQUEST_RE = /^\s*(GET|POST|PUT|DELETE|HEAD|PATCH)\s+\/?[\w\-.*,:%{}$]+/i;
+function isOpenSearchRequest(code) { return OS_REQUEST_RE.test(String(code || "")); }
+
+// Park the request on this server (Dev Tools only preloads from an http(s) URL) and open it.
+async function openInDashboards(code, conn, btn) {
+  const base = dashboardsBase(conn);
+  if (!base) { flashButton(btn, "Set Dashboards URL"); return; }
+  let text = String(code).trim();
+  if (!/^\s*(GET|POST|PUT|DELETE|HEAD|PATCH)\s/i.test(text)) text = "GET " + text;
+  try {
+    const { path } = await api("/api/snippets", { method: "POST", body: JSON.stringify({ text }) });
+    const loadFrom = new URL(path, window.location.origin).toString();
+    window.open(`${base}/app/dev_tools#/console?load_from=${encodeURIComponent(loadFrom)}`, "_blank", "noopener");
+    flashButton(btn, "Opened");
+  } catch (err) {
+    flashButton(btn, "Failed");
+    setChatNotice(`Could not build the Dashboards link: ${err.message}`);
+  }
+}
+
+function renderTagPreview() {
+  const tags = String($("connTags").value || "").split(",").map((t) => t.trim()).filter(Boolean);
+  $("connTagPreview").innerHTML = tagChips(tags);
+}
+$("connTags").addEventListener("input", renderTagPreview);
 
 $("newConn").onclick = () => openConnDialog();
 $("editConn").onclick = () => state.active && openConnDialog(state.active);
@@ -1264,7 +1323,9 @@ function setChatNotice(msg) {
 
 function renderChatContext() {
   const c = state.active;
-  $("chatContext").textContent = c ? `Context: ${c.name} (${c.driver}${c.readOnly ? ", read-only" : ""})` : "No connection selected";
+  $("chatContext").innerHTML = c
+    ? `Context: ${escapeHtml(c.name)} (${escapeHtml(c.driver)}${c.readOnly ? ", read-only" : ""}) ${tagChips(c.tags)}`
+    : "No connection selected";
 }
 
 function applyChatOpen() {
@@ -1327,9 +1388,21 @@ $("chatDelete").onclick = async (e) => {
 };
 
 // Minimal markdown: fences, inline code, bold, bullets, pipe tables, paragraphs.
-function renderMarkdown(md) {
+// Models often glue a fence to the end of a sentence ("…run it fresh.```") or start the
+// content on the fence line. Put fences back on their own lines before parsing.
+function normalizeFences(md) {
+  return String(md || "")
+    .replace(/\r\n?/g, "\n")
+    .replace(/([^\n`])(```)/g, "$1\n$2")
+    // The lookahead stops the language token from backtracking ("```sql" must not split
+    // into "```sq" + "l"); it only fires when real content is glued to the fence.
+    .replace(/(```[A-Za-z0-9_+.-]*)(?![A-Za-z0-9_+.-])([^\n`])/g, "$1\n$2");
+}
+
+function renderMarkdown(md, ctx = {}) {
+  const osConn = ctx.osConn || null;
   const out = [];
-  const lines = String(md || "").replace(/\r/g, "").split("\n");
+  const lines = normalizeFences(md).split("\n");
   let i = 0;
   const inline = (t) => escapeHtml(t).replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>");
   while (i < lines.length) {
@@ -1343,7 +1416,10 @@ function renderMarkdown(md) {
       i++;
       const code = buf.join("\n");
       const runnable = state.active && (lang === "sql" || lang === "" || lang === "redis" || lang === "json" || lang === "http");
-      out.push(`<div class="relative code-block"><pre><code>${escapeHtml(code)}</code></pre><div class="absolute top-1 right-1 flex gap-1 opacity-70 hover:opacity-100"><button type="button" class="tb-btn !py-0 !px-1.5 code-copy" data-code="${escapeHtml(code)}">Copy</button>${runnable ? `<button type="button" class="tb-btn !py-0 !px-1.5 code-run" data-code="${escapeHtml(code)}">Open in tab</button>` : ""}</div></div>`);
+      const osBtn = osConn && isOpenSearchRequest(code)
+        ? `<button type="button" class="tb-btn !py-0 !px-1.5 code-dash" data-code="${escapeHtml(code)}" data-conn="${escapeHtml(osConn.id)}" title="Open this request in OpenSearch Dashboards Dev Tools (${escapeHtml(osConn.name)})">${icon("arrow-top-right-on-square", "w-3 h-3")}Dashboards</button>`
+        : "";
+      out.push(`<div class="relative code-block"><pre><code>${escapeHtml(code)}</code></pre><div class="absolute top-1 right-1 flex gap-1 opacity-70 hover:opacity-100"><button type="button" class="tb-btn !py-0 !px-1.5 code-copy" data-code="${escapeHtml(code)}">Copy</button>${runnable ? `<button type="button" class="tb-btn !py-0 !px-1.5 code-run" data-code="${escapeHtml(code)}">Open in tab</button>` : ""}${osBtn}</div></div>`);
       continue;
     }
     if (/^\s*\|.*\|\s*$/.test(l) && i + 1 < lines.length && /^\s*\|[\s:|-]+\|\s*$/.test(lines[i + 1])) {
@@ -1385,6 +1461,17 @@ function toolCardHtml(ev) {
 }
 
 // Merge tool_call + tool_result events by toolId so each tool shows once with its final status.
+// The connection an assistant turn worked against: prefer the one its tool calls named,
+// fall back to the active connection. Only OpenSearch connections get Dashboards links.
+function osConnFor(events) {
+  for (const e of [...(events || [])].reverse()) {
+    const id = e?.input && typeof e.input === "object" ? e.input.connection_id : null;
+    const c = id && state.connections.find((x) => x.id === id);
+    if (c && kindOf(c.driver) === "search") return c;
+  }
+  return state.active && kindOf(state.active.driver) === "search" ? state.active : null;
+}
+
 function mergeToolEvents(events) {
   const byId = new Map();
   for (const e of events || []) {
@@ -1401,7 +1488,7 @@ function renderChatMessages() {
     if (m.role === "user") return `<div class="chat-msg user"><div class="bubble whitespace-pre-wrap">${escapeHtml(m.content)}</div></div>`;
     let events = [];
     try { events = m.events ? JSON.parse(m.events) : []; } catch {}
-    return `<div class="chat-msg assistant">${mergeToolEvents(events).map(toolCardHtml).join("")}<div class="bubble">${renderMarkdown(m.content)}</div></div>`;
+    return `<div class="chat-msg assistant">${mergeToolEvents(events).map(toolCardHtml).join("")}<div class="bubble">${renderMarkdown(m.content, { osConn: osConnFor(events) })}</div></div>`;
   }).join("") || `<div class="text-zinc-500 text-xs px-1">Ask something like “which tables have a merchant_id column?” or “count rows per status in merchant”.</div>`;
   wireCodeButtons(box);
   box.scrollTop = box.scrollHeight;
@@ -1435,6 +1522,12 @@ function flashButton(b, text) {
 $("chatMessages").addEventListener("click", async (e) => {
   const copy = e.target.closest(".code-copy");
   if (copy) { e.preventDefault(); flashButton(copy, (await copyText(copy.dataset.code)) ? "Copied" : "Copy failed"); return; }
+  const dash = e.target.closest(".code-dash");
+  if (dash) {
+    e.preventDefault();
+    openInDashboards(dash.dataset.code, state.connections.find((c) => c.id === dash.dataset.conn) || state.active, dash);
+    return;
+  }
   const run = e.target.closest(".code-run");
   if (run) {
     e.preventDefault();
@@ -1478,6 +1571,7 @@ $("chatForm").addEventListener("submit", async (e) => {
   }, 250);
   // Phase text follows the last thing the model did, so the wait is never silent.
   const phase = () => {
+    if (live._waiting) return live._waiting;
     if (live._thought && !live.content) return live._thought.replace(/\s+/g, " ").slice(0, 70);
     const open = mergeToolEvents(live._events).filter((e) => e.status !== "completed" && e.status !== "failed" && e.status !== "error");
     if (open.length) return `Running ${String(open[open.length - 1].title || "tool").replace(/^sqlmcp___|^@?sqlmcp\//, "")}…`;
@@ -1487,7 +1581,7 @@ $("chatForm").addEventListener("submit", async (e) => {
   };
   const paint = () => {
     label.textContent = phase();
-    bubble.innerHTML = renderMarkdown(live.content) || `<div class="space-y-1.5 py-0.5"><div class="skeleton w-3/4"></div><div class="skeleton w-1/2"></div></div>`;
+    bubble.innerHTML = renderMarkdown(live.content, { osConn: osConnFor(live._events) }) || `<div class="space-y-1.5 py-0.5"><div class="skeleton w-3/4"></div><div class="skeleton w-1/2"></div></div>`;
     tools.innerHTML = mergeToolEvents(live._events).map(toolCardHtml).join("");
     box.scrollTop = box.scrollHeight;
   };
@@ -1499,7 +1593,11 @@ $("chatForm").addEventListener("submit", async (e) => {
   let errorText = "";
   try {
     const res = await fetch(`/api/chat/threads/${tid}/send`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ message: text, connectionId: state.active?.id || "" }), signal: ctrl.signal });
-    if (!res.ok) { const d = await res.json().catch(() => ({})); throw new Error(d.error || res.statusText); }
+    if (!res.ok) {
+      const d = await res.json().catch(() => ({}));
+      if (res.status === 409) $("chatInput").value = text; // keep the message so it can be resent
+      throw new Error(d.error || res.statusText);
+    }
     const reader = res.body.getReader(); const dec = new TextDecoder(); let buf = "";
     for (;;) {
       const { value, done } = await reader.read();
@@ -1511,11 +1609,16 @@ $("chatForm").addEventListener("submit", async (e) => {
         const line = chunk.split("\n").find((l) => l.startsWith("data: "));
         if (!line) continue;
         let ev; try { ev = JSON.parse(line.slice(6)); } catch { continue; }
-        if (ev.type === "text") live.content += ev.text;
-        else if (ev.type === "thought") live._thought = ev.text;
-        else if (ev.type === "tool_call" || ev.type === "tool_result") live._events.push(ev);
+        if (ev.type === "text") { live.content += ev.text; live._waiting = null; }
+        else if (ev.type === "thought") { live._thought = ev.text; live._waiting = null; }
+        else if (ev.type === "tool_call" || ev.type === "tool_result") { live._events.push(ev); live._waiting = null; }
         else if (ev.type === "error") errorText = ev.text;
-        else if (ev.type === "log") { live._logs = live._logs || []; live._logs.push(ev.text); }
+        else if (ev.type === "log") {
+          live._logs = live._logs || [];
+          live._logs.push(ev.text);
+          // The server warns when the CLI has gone quiet; show it instead of burying it.
+          if (/^still waiting/i.test(ev.text)) live._waiting = ev.text;
+        }
         paint();
       }
     }
@@ -1535,6 +1638,11 @@ $("chatForm").addEventListener("submit", async (e) => {
   paint();
   wireCodeButtons(liveEl);
   await loadChatThreads();
+  // Re-read the thread so the panel matches what was stored: a stopped or failed turn is
+  // now persisted too, instead of vanishing on the next reload.
+  if (state.chat.threadId === tid) {
+    try { state.chat.messages = await api(`/api/chat/threads/${tid}/messages`); renderChatMessages(); } catch {}
+  }
   if (/^\s*(create|alter|drop|truncate)/i.test(text) || live._events.some((e) => /execute_sql/.test(e.title || ""))) { if (state.sideTab === "migrations") { await loadMigrations(); renderMigrations(); } if (state.sideTab === "history") { await loadHistory(); renderHistory(); } }
 });
 
@@ -1636,12 +1744,18 @@ async function renderMcpSettings() {
   let info;
   try { info = await api("/api/mcp"); } catch (err) { box.innerHTML = `<div class="text-rose-400 text-sm">${escapeHtml(err.message)}</div>`; return; }
 
+  await loadSettings();
   const args = ["--mcp"];
   if (info.customDataDir) args.push("-data", info.dataDir);
   const cmdLine = [shellQuote(info.executable), ...args.map(shellQuote)].join(" ");
   const json = JSON.stringify({ mcpServers: { sqlmcp: { command: info.executable, args } } }, null, 2);
   const yaml = `mcp_servers:\n  sqlmcp:\n    command: ${JSON.stringify(info.executable)}\n    args: [${args.map((a) => JSON.stringify(a)).join(", ")}]`;
   const claudeCli = `claude mcp add sqlmcp -- ${cmdLine}`;
+
+  const httpURL = new URL(info.httpEndpoint || "/mcp", window.location.origin).toString();
+  const hdr = info.httpTokenSet ? ` --header "Authorization: Bearer <your token>"` : "";
+  const httpCli = `claude mcp add --transport http sqlmcp ${httpURL}${hdr}`;
+  const httpJSON = JSON.stringify({ mcpServers: { sqlmcp: { type: "http", url: httpURL, ...(info.httpTokenSet ? { headers: { Authorization: "Bearer <your token>" } } : {}) } } }, null, 2);
 
   box.innerHTML = `
     <div class="flex items-start gap-3">
@@ -1662,10 +1776,36 @@ async function renderMcpSettings() {
       <dt class="text-zinc-500">Data dir</dt><dd class="font-mono text-zinc-200 break-all">${escapeHtml(info.dataDir)}${info.customDataDir ? ` <span class="text-amber-400 font-sans">(custom: the MCP process must be given the same <code>-data</code> flag, included below)</span>` : ` <span class="text-zinc-500 font-sans">(default)</span>`}</dd>
     </dl>
 
-    <div class="space-y-3">
-      ${codeBlock("Claude Code (terminal)", claudeCli, "sh")}
-      ${codeBlock("Claude Desktop · Cursor · Windsurf · Claude Code .mcp.json", json, "json")}
-      ${codeBlock("Hermes (YAML)", yaml, "yaml")}
+    <div class="flex items-center gap-1 pt-1 text-xs">
+      <button type="button" class="tab-btn mcp-mode active px-3 py-1.5 text-zinc-400 hover:text-zinc-200" data-mode="http">HTTP (this server)</button>
+      <button type="button" class="tab-btn mcp-mode px-3 py-1.5 text-zinc-400 hover:text-zinc-200" data-mode="stdio">stdio (spawn a process)</button>
+    </div>
+
+    <div class="mcp-pane" data-mode="http">
+      <p class="text-xs text-zinc-500 mb-2">The running app also speaks MCP over Streamable HTTP at <span class="font-mono text-zinc-300">${escapeHtml(httpURL)}</span>. Agents connect to this process, so there is no second copy of the app and no path to keep in sync. It only works while the app is running.</p>
+      <div class="space-y-3">
+        ${codeBlock("Claude Code (terminal)", httpCli, "sh")}
+        ${codeBlock("Claude Desktop · Cursor · Windsurf · .mcp.json", httpJSON, "json")}
+      </div>
+      <div class="mt-3 rounded-lg border border-zinc-800 p-3 space-y-2">
+        <div class="text-xs text-zinc-300">Access token (optional)</div>
+        <p class="text-xs text-zinc-500">Requests from a browser page are already limited to this machine's own origin. A token additionally requires <span class="font-mono">Authorization: Bearer …</span> on every call — use one if the port is reachable from elsewhere.</p>
+        <div class="flex gap-2">
+          <input id="mcpToken" type="password" autocomplete="off" spellcheck="false" placeholder="${info.httpTokenSet ? "a token is set — type a new one to replace it" : "no token: any local client may connect"}" class="tb-input flex-1 font-mono" />
+          <button type="button" id="mcpTokenGen" class="tb-btn">Generate</button>
+          <button type="button" id="mcpTokenSave" class="tb-btn">Save</button>
+          <button type="button" id="mcpTokenClear" class="tb-btn text-rose-400">Clear</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="mcp-pane hidden" data-mode="stdio">
+      <p class="text-xs text-zinc-500 mb-2">The client starts its own copy of the binary and talks over stdin/stdout. Works when the app is not running, but the path must stay valid.</p>
+      <div class="space-y-3">
+        ${codeBlock("Claude Code (terminal)", claudeCli, "sh")}
+        ${codeBlock("Claude Desktop · Cursor · Windsurf · .mcp.json", json, "json")}
+        ${codeBlock("Hermes (YAML)", yaml, "yaml")}
+      </div>
     </div>
 
     <div>
@@ -1675,6 +1815,24 @@ async function renderMcpSettings() {
       </div>
       <p class="text-xs text-zinc-500 mt-2">Write statements are blocked for agents unless the connection is not read-only <em>and</em> the tool call passes <code>allow_write=true</code>. Every agent query is recorded in History with source <code>mcp</code>.</p>
     </div>`;
+
+  box.querySelectorAll(".mcp-mode").forEach((b) => (b.onclick = () => {
+    box.querySelectorAll(".mcp-mode").forEach((x) => x.classList.toggle("active", x === b));
+    box.querySelectorAll(".mcp-pane").forEach((p) => p.classList.toggle("hidden", p.dataset.mode !== b.dataset.mode));
+  }));
+  const tokenInput = box.querySelector("#mcpToken");
+  box.querySelector("#mcpTokenGen").onclick = () => {
+    const bytes = new Uint8Array(24);
+    crypto.getRandomValues(bytes);
+    tokenInput.type = "text";
+    tokenInput.value = btoa(String.fromCharCode(...bytes)).replace(/[+/=]/g, "").slice(0, 32);
+  };
+  box.querySelector("#mcpTokenSave").onclick = async () => {
+    if (!tokenInput.value.trim()) return;
+    await saveSettings({ "mcp.httpToken": tokenInput.value.trim() });
+    renderMcpSettings();
+  };
+  box.querySelector("#mcpTokenClear").onclick = async () => { await saveSettings({ "mcp.httpToken": "" }); renderMcpSettings(); };
 
   box.querySelectorAll(".copy-btn").forEach((b) => (b.onclick = async () => {
     try { await navigator.clipboard.writeText(b.dataset.copy); } catch {}

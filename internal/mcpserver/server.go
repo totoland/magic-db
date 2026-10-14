@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -20,7 +21,7 @@ type ToolDoc struct {
 }
 
 var toolDocs = []ToolDoc{
-	{"list_connections", "List saved database connections (passwords omitted)."},
+	{"list_connections", "List saved data sources (passwords omitted). Each has a name, driver and tags such as QRGW, UAT or PROD. Call this first and pick the connection whose tags/name match the words in the user's request (e.g. \"QRCode record in UAT\" -> the connection tagged QRGW + UAT); ask only if two or more match equally well."},
 	{"list_tables", "List tables/views for a connection (Redis: key namespaces per db; OpenSearch: indices and aliases)."},
 	{"describe_table", "Describe columns of a table (OpenSearch: mapping fields; Redis: the fixed key/type/ttl/length/value columns)."},
 	{"execute_sql", "Execute a query. SQL for SQL databases; Redis commands (one per line) for Redis; a REST request (GET /_cat/indices, POST /idx/_search {json}) or SQL for OpenSearch. Read-only by default. Writes require allow_write=true AND a non-readOnly connection."},
@@ -197,6 +198,20 @@ func New(st *store.Store) *server.MCPServer {
 
 func ServeStdio(st *store.Store) error {
 	return server.ServeStdio(New(st))
+}
+
+// HTTPEndpoint is where the Streamable HTTP transport is mounted on the UI server.
+const HTTPEndpoint = "/mcp"
+
+// NewStreamableHandler returns an http.Handler speaking MCP's Streamable HTTP transport
+// (POST for requests, GET for the notification stream). Mount it at HTTPEndpoint.
+func NewStreamableHandler(st *store.Store) http.Handler {
+	return server.NewStreamableHTTPServer(New(st), server.WithEndpointPath(HTTPEndpoint))
+}
+
+// ServeStreamableHTTP runs the MCP server over Streamable HTTP on its own address.
+func ServeStreamableHTTP(st *store.Store, addr string) error {
+	return server.NewStreamableHTTPServer(New(st), server.WithEndpointPath(HTTPEndpoint)).Start(addr)
 }
 
 func open(st *store.Store, id string) (store.Connection, engine.Source, error) {

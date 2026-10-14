@@ -4,15 +4,20 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/totoland/sqlmcp/internal/chat"
@@ -32,6 +37,10 @@ type Server struct {
 	DataDir        string
 	DefaultDataDir string
 	stats          *procstats.Sampler
+	// One assistant turn per thread: two kiro-cli processes resuming the same Kiro
+	// session compete and can hang each other.
+	turnMu    sync.Mutex
+	turnsBusy map[int64]bool
 }
 
 func New(st *store.Store, web fs.FS) *Server {
@@ -62,6 +71,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/connections/{id}/tables/{table}/rows", s.browseRows)
 	mux.HandleFunc("POST /api/connections/{id}/query", s.runQuery)
 	mux.HandleFunc("GET /api/history", s.history)
+	mux.HandleFunc("POST /api/snippets", s.createSnippet)
+	mux.HandleFunc("GET /api/snippets/{sid}", s.getSnippet)
 	mux.HandleFunc("GET /api/settings", s.getSettings)
 	mux.HandleFunc("PUT /api/settings", s.putSettings)
 	mux.HandleFunc("GET /api/connections/{id}/migrations", s.listMigrations)
@@ -79,6 +90,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/queries", s.listQueries)
 	mux.HandleFunc("POST /api/queries", s.saveQuery)
 	mux.HandleFunc("DELETE /api/queries/{id}", s.deleteQuery)
+	// MCP over Streamable HTTP, so agents can connect to the running app instead of
+	// spawning a second process. Guarded separately from the wildcard-CORS /api routes.
+	mcpHandler := s.guardMCP(mcpserver.NewStreamableHandler(s.Store))
+	mux.Handle(mcpserver.HTTPEndpoint, mcpHandler)
+	mux.Handle(mcpserver.HTTPEndpoint+"/", mcpHandler)
+
 	if s.Web != nil {
 		// Embedded files carry no modification time, so browsers cannot revalidate them.
 		// Force revalidation so a rebuilt binary is picked up on a normal reload.
@@ -93,6 +110,11 @@ func (s *Server) Handler() http.Handler {
 
 func cors(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The MCP endpoint does its own (stricter) checks; never give it wildcard CORS.
+		if r.URL.Path == mcpserver.HTTPEndpoint || strings.HasPrefix(r.URL.Path, mcpserver.HTTPEndpoint+"/") {
+			next.ServeHTTP(w, r)
+			return
+		}
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
 		w.Header().Set("Access-Control-Allow-Methods", "GET,POST,DELETE,OPTIONS")
@@ -141,14 +163,100 @@ func (s *Server) mcpInfo(w http.ResponseWriter, _ *http.Request) {
 		"customDataDir":  customData,
 		"version":        mcpserver.Version,
 		"transport":      "stdio",
+		"httpEndpoint":   mcpserver.HTTPEndpoint,
+		"httpTokenSet":   strings.TrimSpace(s.Store.GetSetting(KeyMCPToken, "")) != "",
 		"tools":          mcpserver.Tools(),
 	})
+}
+
+// guardMCP protects the Streamable HTTP endpoint. The MCP spec asks local servers to
+// validate Origin (DNS-rebinding defence); on top of that an optional bearer token can be
+// required, which is what remote/shared setups should use.
+func (s *Server) guardMCP(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if origin := r.Header.Get("Origin"); origin != "" && !isLocalOrigin(origin) {
+			http.Error(w, "origin not allowed", http.StatusForbidden)
+			return
+		}
+		if want := strings.TrimSpace(s.Store.GetSetting(KeyMCPToken, "")); want != "" {
+			got := strings.TrimPrefix(strings.TrimSpace(r.Header.Get("Authorization")), "Bearer ")
+			if subtle.ConstantTimeCompare([]byte(got), []byte(want)) != 1 {
+				w.Header().Set("WWW-Authenticate", `Bearer realm="sqlmcp"`)
+				http.Error(w, "missing or invalid bearer token", http.StatusUnauthorized)
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// KeyMCPToken is the settings key holding the optional bearer token for /mcp.
+const KeyMCPToken = "mcp.httpToken"
+
+func isLocalOrigin(origin string) bool {
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	switch u.Hostname() {
+	case "localhost", "127.0.0.1", "::1", "[::1]":
+		return true
+	}
+	return false
+}
+
+// ---- snippets ----
+//
+// OpenSearch Dashboards' Dev Tools console can preload a request, but only from an
+// http(s) URL (its loader rejects data: URIs). So the UI parks the query here and hands
+// Dashboards a link back to this server; the browser fetches it cross-origin, which the
+// wildcard CORS header allows. Snippets are stored in app.db so links survive a restart.
+
+const snippetMaxLen = 128 * 1024
+
+func (s *Server) createSnippet(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Text string `json:"text"`
+	}
+	if err := readJSON(r, &in); err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	if strings.TrimSpace(in.Text) == "" {
+		writeErr(w, 400, fmt.Errorf("text is empty"))
+		return
+	}
+	if len(in.Text) > snippetMaxLen {
+		in.Text = in.Text[:snippetMaxLen]
+	}
+	buf := make([]byte, 9)
+	if _, err := rand.Read(buf); err != nil {
+		writeErr(w, 500, err)
+		return
+	}
+	id := base64.RawURLEncoding.EncodeToString(buf)
+	if err := s.Store.AddSnippet(id, in.Text); err != nil {
+		writeErr(w, 500, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"id": id, "path": "/api/snippets/" + id})
+}
+
+func (s *Server) getSnippet(w http.ResponseWriter, r *http.Request) {
+	text, err := s.Store.GetSnippet(r.PathValue("sid"))
+	if err != nil {
+		http.Error(w, "snippet not found", 404)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write([]byte(text))
 }
 
 // ---- settings ----
 
 // Keys whose values are secrets: the API reports only whether they are set.
-var secretSettings = map[string]bool{chat.KeyAPIKey: true}
+var secretSettings = map[string]bool{chat.KeyAPIKey: true, KeyMCPToken: true}
 
 func (s *Server) getSettings(w http.ResponseWriter, _ *http.Request) {
 	all, err := s.Store.AllSettings()
@@ -177,7 +285,7 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for k, v := range in {
-		if !strings.HasPrefix(k, "chat.") && !strings.HasPrefix(k, "migrations.") {
+		if !strings.HasPrefix(k, "chat.") && !strings.HasPrefix(k, "migrations.") && !strings.HasPrefix(k, "mcp.") {
 			writeErr(w, 400, fmt.Errorf("unknown setting %q", k))
 			return
 		}
@@ -591,7 +699,7 @@ func (s *Server) chatSend(w http.ResponseWriter, r *http.Request) {
 	prompt := in.Message
 	if all, err := s.Store.ListConnections(); err == nil && len(all) > 0 {
 		var sb strings.Builder
-		sb.WriteString("[Context: saved sqlmcp connections (id · name · driver · access):\n")
+		sb.WriteString("[Context: saved sqlmcp connections (id · name · driver · tags · access):\n")
 		for _, c := range all {
 			ro := "read-only"
 			if !c.ReadOnly {
@@ -601,12 +709,22 @@ func (s *Server) chatSend(w http.ResponseWriter, r *http.Request) {
 			if c.ID == in.ConnectionID {
 				mark = "  <- currently active in the UI"
 			}
-			fmt.Fprintf(&sb, "- %s · %q · %s · %s%s\n", c.ID, c.Name, c.Driver, ro, mark)
+			tags := "no tags"
+			if len(c.Tags) > 0 {
+				tags = "tags: " + strings.Join(c.Tags, ", ")
+			}
+			fmt.Fprintf(&sb, "- %s · %q · %s · %s · %s%s\n", c.ID, c.Name, c.Driver, tags, ro, mark)
 		}
-		sb.WriteString("Default to the active connection; use any other when the user names it or the question clearly concerns it. All of them are reachable through the same tools.]\n\n")
+		sb.WriteString("Pick the connection whose tags or name match the user's words (e.g. \"QRCode in UAT\" -> the one tagged QRGW and UAT); fall back to the active one. If several match equally, ask which. All are reachable through the same tools.]\n\n")
 		sb.WriteString(in.Message)
 		prompt = sb.String()
 	}
+
+	if !s.claimTurn(id) {
+		writeErr(w, 409, fmt.Errorf("this conversation is already waiting for a reply; stop it or wait for it to finish"))
+		return
+	}
+	defer s.releaseTurn(id)
 
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -621,9 +739,12 @@ func (s *Server) chatSend(w http.ResponseWriter, r *http.Request) {
 
 	var answer strings.Builder
 	var toolEvents []chat.Event
+	var lastError string
 	sessionID := thread.KiroSessionID
 	send := func(e chat.Event) {
 		switch e.Type {
+		case "error":
+			lastError = e.Text
 		case "text":
 			answer.WriteString(e.Text)
 		case "tool_call", "tool_result":
@@ -637,18 +758,64 @@ func (s *Server) chatSend(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, "data: %s\n\n", b)
 		flusher.Flush()
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
+	// Not tied to r.Context(): if the browser goes away mid-turn we still want to finish
+	// (or fail) cleanly and persist what we have, so a reload does not lose the answer.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
-	if err := chat.Turn(ctx, s.chatConfig(), thread.KiroSessionID, prompt, send); err != nil && ctx.Err() == nil {
-		send(chat.Event{Type: "error", Text: err.Error()})
+	go func() { // stop the turn if the client disconnects
+		select {
+		case <-r.Context().Done():
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+
+	var turnErr string
+	if err := chat.Turn(ctx, s.chatConfig(), thread.KiroSessionID, prompt, send); err != nil {
+		turnErr = err.Error()
+		if ctx.Err() == nil {
+			send(chat.Event{Type: "error", Text: turnErr})
+		}
 	}
 	if sessionID != thread.KiroSessionID && sessionID != "" {
 		_ = s.Store.UpdateChatThread(id, "", sessionID)
 	}
-	if answer.Len() > 0 || len(toolEvents) > 0 {
-		ev, _ := json.Marshal(toolEvents)
-		_, _ = s.Store.AddChatMessage(store.ChatMessage{ThreadID: id, Role: "assistant", Content: answer.String(), Events: string(ev)})
+	// Always record the turn. A reply that produced nothing used to vanish on reload,
+	// leaving a question with no answer and no explanation.
+	content := answer.String()
+	if strings.TrimSpace(content) == "" {
+		switch {
+		case lastError != "":
+			content = "⚠️ " + lastError
+		case ctx.Err() != nil:
+			content = "⚠️ Stopped before the assistant answered."
+		case turnErr != "":
+			content = "⚠️ " + turnErr
+		default:
+			content = "⚠️ The assistant returned no answer."
+		}
 	}
+	ev, _ := json.Marshal(toolEvents)
+	_, _ = s.Store.AddChatMessage(store.ChatMessage{ThreadID: id, Role: "assistant", Content: content, Events: string(ev)})
+}
+
+func (s *Server) claimTurn(id int64) bool {
+	s.turnMu.Lock()
+	defer s.turnMu.Unlock()
+	if s.turnsBusy == nil {
+		s.turnsBusy = map[int64]bool{}
+	}
+	if s.turnsBusy[id] {
+		return false
+	}
+	s.turnsBusy[id] = true
+	return true
+}
+
+func (s *Server) releaseTurn(id int64) {
+	s.turnMu.Lock()
+	delete(s.turnsBusy, id)
+	s.turnMu.Unlock()
 }
 
 func (s *Server) listConnections(w http.ResponseWriter, _ *http.Request) {

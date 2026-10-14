@@ -21,6 +21,16 @@ import (
 	"time"
 )
 
+// Idle watchdog: Kiro can connect and then go quiet (throttling, a stuck MCP start, a lost
+// session). Without this the turn would sit silent until the caller's context expires.
+var (
+	IdleNotice = 45 * time.Second // tell the user we are still waiting
+	IdleAbort  = 4 * time.Minute  // give up and say why
+)
+
+// Aliases so tests can shrink the thresholds.
+var idleNoticeVar, idleAbortVar = &IdleNotice, &IdleAbort
+
 const (
 	AgentName = "sqlmcp"
 	// Settings keys (stored in the app's settings table).
@@ -55,6 +65,52 @@ func (c Config) command() (string, []string) {
 }
 
 func (c Config) binary() string { b, _ := c.command(); return b }
+
+// Flags this package always supplies. A copy in the user's command setting would be passed
+// twice, and kiro-cli rejects duplicates ("--no-interactive cannot be used multiple times").
+var reservedFlags = map[string]bool{
+	"--no-interactive": true, "--output-format": true, "--agent": true,
+	"--trust-tools": true, "--trust-all-tools": true, "-a": true,
+	"--resume-id": true, "--resume": true, "-r": true, "--model": true,
+}
+
+// Reserved flags whose value is a separate argument.
+var reservedTakesValue = map[string]bool{"--output-format": true, "--agent": true, "--resume-id": true, "--model": true}
+
+// sanitizeExtra strips a leading "chat" subcommand and any flag we already pass, so a
+// setting like "kiro-cli chat --no-interactive --v3" contributes only "--v3".
+func sanitizeExtra(extra []string) []string {
+	out := make([]string, 0, len(extra))
+	for i := 0; i < len(extra); i++ {
+		a := extra[i]
+		if i == 0 && strings.EqualFold(a, "chat") {
+			continue
+		}
+		name := a
+		hasInline := false
+		if eq := strings.IndexByte(a, '='); eq > 0 {
+			name, hasInline = a[:eq], true
+		}
+		if reservedFlags[name] {
+			if !hasInline && reservedTakesValue[name] && i+1 < len(extra) && !strings.HasPrefix(extra[i+1], "-") {
+				i++ // drop its value too
+			}
+			continue
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
+// modelFlag returns the model to request, treating placeholders as "let Kiro decide".
+func (c Config) modelFlag() string {
+	m := strings.TrimSpace(c.Model)
+	switch strings.ToLower(m) {
+	case "", "auto", "default", "(default)":
+		return ""
+	}
+	return m
+}
 
 func splitCommand(s string) []string {
 	var out []string
@@ -112,7 +168,8 @@ const agentPrompt = `You are the AI assistant built into sqlmcp, a database clie
 list_connections, list_tables, describe_table, list_migrations, execute_sql and query_history.
 
 Rules:
-- Start by calling list_connections if you do not know the connection id; prefer the connection the user names or the active one given in the message.
+- Each connection carries tags (e.g. QRGW, UAT, PROD). Match the words in the request against those tags, then the connection name, then the driver: "the latest QRCode record in UAT" means the connection tagged QRGW and UAT. Use the active connection only when nothing matches better. If two connections match equally well, name them and ask which one; never guess between a UAT and a PROD source.
+- Say which connection you used in one short line before the result.
 - Explore schema with list_tables / describe_table before writing queries. Never guess column names.
 - Queries are read-only unless the user explicitly asks to modify data AND the connection allows writes; then pass allow_write=true and say what you are about to change first.
 - Redis connections take commands (one per line); OpenSearch takes REST (GET /_cat/indices, POST /idx/_search {...}) or SQL; OBKV takes GET/SCAN/PUT/DELETE statements or SQL.
@@ -140,8 +197,7 @@ type AgentFile struct {
 // BuildAgent returns the agent document for this config.
 func BuildAgent(c Config) AgentFile {
 	var model *string
-	if strings.TrimSpace(c.Model) != "" {
-		m := c.Model
+	if m := c.modelFlag(); m != "" {
 		model = &m
 	}
 	return AgentFile{
@@ -192,6 +248,12 @@ type Status struct {
 	Problem     string `json:"problem,omitempty"`
 }
 
+// LooksLikeAPIKey reports whether a key has Kiro's documented shape (ksk_…).
+func LooksLikeAPIKey(k string) bool {
+	k = strings.TrimSpace(k)
+	return k == "" || (strings.HasPrefix(k, "ksk_") && len(k) >= 16)
+}
+
 // CheckStatus probes the CLI (version + whoami). It never prompts for login.
 func CheckStatus(ctx context.Context, c Config) Status {
 	st := Status{Binary: c.binary(), HasAPIKey: strings.TrimSpace(c.APIKey) != ""}
@@ -206,11 +268,11 @@ func CheckStatus(ctx context.Context, c Config) Status {
 		st.Problem = fmt.Sprintf("%s not found on PATH. Install Kiro CLI (https://kiro.dev/cli) or set the path in Settings > AI (flags such as --v3 may follow the path).", bin)
 		return st
 	}
-	if len(extra) > 0 {
-		st.Binary = path + " " + strings.Join(extra, " ")
+	if e := sanitizeExtra(extra); len(e) > 0 {
+		st.Binary = path + " " + strings.Join(e, " ")
 	}
 	st.Found = true
-	if len(extra) == 0 {
+	if len(sanitizeExtra(extra)) == 0 {
 		st.Binary = path
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -230,6 +292,8 @@ func CheckStatus(ctx context.Context, c Config) Status {
 		st.Identity = firstLine(ident)
 	}
 	switch {
+	case st.HasAPIKey && !LooksLikeAPIKey(c.APIKey):
+		st.Problem = "The saved Kiro API key does not look like a key (they start with ksk_). Replace or clear it in Settings > AI; while it is set it overrides your kiro-cli login."
 	case st.LoggedIn || st.HasAPIKey:
 		st.Ready = true
 	default:
@@ -311,12 +375,12 @@ func Turn(ctx context.Context, c Config, resumeID, prompt string, emit func(Even
 	}
 	bin, extra := c.command()
 	args := []string{"chat", "--no-interactive", "--output-format", "stream-json", "--agent", AgentName, "--trust-tools=@sqlmcp"}
-	args = append(args, extra...) // user-supplied flags from Settings > AI, e.g. --v3
+	args = append(args, sanitizeExtra(extra)...) // user flags from Settings > AI, e.g. --v3
 	if resumeID != "" {
 		args = append(args, "--resume-id", resumeID)
 	}
-	if strings.TrimSpace(c.Model) != "" {
-		args = append(args, "--model", c.Model)
+	if m := c.modelFlag(); m != "" {
+		args = append(args, "--model", m)
 	}
 	args = append(args, prompt)
 	cmd := exec.CommandContext(ctx, bin, args...)
@@ -325,6 +389,7 @@ func Turn(ctx context.Context, c Config, resumeID, prompt string, emit func(Even
 	if strings.TrimSpace(c.APIKey) != "" {
 		cmd.Env = append(cmd.Env, "KIRO_API_KEY="+c.APIKey)
 	}
+	newProcessGroup(cmd)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return err
@@ -351,10 +416,46 @@ func Turn(ctx context.Context, c Config, resumeID, prompt string, emit func(Even
 			return
 		}
 		abortReason = reason
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
-		}
+		killProcessTree(cmd)
 	}
+
+	// Any byte from the child counts as progress for the watchdog.
+	var lastMu sync.Mutex
+	last := time.Now()
+	touch := func() { lastMu.Lock(); last = time.Now(); lastMu.Unlock() }
+	idleFor := func() time.Duration { lastMu.Lock(); defer lastMu.Unlock(); return time.Since(last) }
+
+	done := make(chan struct{})
+	go func() { // context cancellation (Stop, client disconnect) must kill the whole tree
+		select {
+		case <-ctx.Done():
+			killProcessTree(cmd)
+		case <-done:
+		}
+	}()
+	go func() {
+		tick := time.NewTicker(5 * time.Second)
+		defer tick.Stop()
+		noticed := false
+		for {
+			select {
+			case <-done:
+				return
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+				idle := idleFor()
+				if idle >= *idleAbortVar {
+					abort(fmt.Sprintf("no output from %s for %s. It may be waiting on authentication, a throttled request, or an MCP server that will not start. Try again, or run the same prompt in a terminal to see what it is doing.", filepath.Base(bin), idle.Round(time.Second)))
+					return
+				}
+				if !noticed && idle >= *idleNoticeVar {
+					noticed = true
+					safeEmit(Event{Type: "log", Text: fmt.Sprintf("still waiting — no output for %s (will stop at %s)", idle.Round(time.Second), *idleAbortVar)})
+				}
+			}
+		}
+	}()
 
 	var wg sync.WaitGroup
 	var stderrBuf strings.Builder
@@ -364,6 +465,7 @@ func Turn(ctx context.Context, c Config, resumeID, prompt string, emit func(Even
 		sc := bufio.NewScanner(stderr)
 		sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 		for sc.Scan() {
+			touch()
 			line := stripANSI(strings.TrimSpace(sc.Text()))
 			if line == "" {
 				continue
@@ -386,11 +488,13 @@ func Turn(ctx context.Context, c Config, resumeID, prompt string, emit func(Even
 		sc := bufio.NewScanner(stdout)
 		sc.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
 		for sc.Scan() {
+			touch()
 			p.line(sc.Text())
 		}
 		p.flush()
 	}()
 	wg.Wait()
+	close(done)
 	werr := cmd.Wait()
 	if ctx.Err() != nil {
 		return ctx.Err()
@@ -399,24 +503,36 @@ func Turn(ctx context.Context, c Config, resumeID, prompt string, emit func(Even
 	reason := abortReason
 	abortMu.Unlock()
 	if reason != "" {
-		safeEmit(Event{Type: "error", Text: "Sandbox check failed: " + reason})
+		prefix := "Sandbox check failed: "
+		if strings.HasPrefix(reason, "no output from ") {
+			prefix = "The assistant stopped responding: "
+		}
+		safeEmit(Event{Type: "error", Text: prefix + reason})
 		return nil
 	}
 	if werr != nil {
-		code := -1
-		var ee *exec.ExitError
-		if errors.As(werr, &ee) {
-			code = ee.ExitCode()
-		}
-		var meaningful []string
+		code := exitCodeOf(werr)
+		var meaningful, raw []string
 		for _, l := range strings.Split(stderrBuf.String(), "\n") {
-			if l != "" && !isNoiseLine(l) {
+			if l == "" {
+				continue
+			}
+			raw = append(raw, l)
+			if !isNoiseLine(l) {
 				meaningful = append(meaningful, l)
 			}
 		}
 		msg := strings.TrimSpace(strings.Join(meaningful, "\n"))
 		if msg == "" {
-			msg = werr.Error()
+			// Kiro can fail with nothing but routine chatter on stderr (a rejected API key
+			// exits 1 silently). Show the tail of what it did print plus the likely cause.
+			if len(raw) > 4 {
+				raw = raw[len(raw)-4:]
+			}
+			msg = fmt.Sprintf("kiro-cli exited with status %d and no error message. This usually means the Kiro API key was rejected or the session is not authenticated: check Settings > AI, or run `kiro-cli login`.", exitCodeOf(werr))
+			if len(raw) > 0 {
+				msg += "\n\nLast output:\n" + strings.Join(raw, "\n")
+			}
 		}
 		if p.sawText {
 			// Model answered but the CLI exited non-zero (e.g. MCP shutdown warning): keep the answer.
@@ -439,6 +555,14 @@ func isNoiseLine(line string) bool {
 		strings.Contains(l, "--trace-warnings") ||
 		strings.Contains(l, "[krs]") ||
 		strings.Contains(l, "kas.server")
+}
+
+func exitCodeOf(err error) int {
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		return ee.ExitCode()
+	}
+	return -1
 }
 
 func friendlyError(msg string) string {

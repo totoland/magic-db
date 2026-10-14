@@ -52,6 +52,13 @@ mcp_servers:
     args: ["--mcp"]
 ```
 
+Two transports, same tools:
+
+- **HTTP (recommended while the app runs):** the UI server also serves MCP at `http://127.0.0.1:3847/mcp`.
+  `claude mcp add --transport http sqlmcp http://127.0.0.1:3847/mcp`
+  Agents talk to the running process, so there is no second copy and no path to keep current. Non-local `Origin` headers are rejected; set an optional bearer token in Settings › MCP if the port is reachable from elsewhere.
+- **stdio:** the client starts its own copy of the binary (config below). Works when the app is not running.
+
 MCP tools:
 
 - `list_connections`
@@ -59,6 +66,7 @@ MCP tools:
 - `describe_table`
 - `execute_sql` (read-only unless `allow_write=true` and connection is not read-only)
 - `query_history`
+- `list_migrations`
 
 ## Non-SQL sources
 
@@ -71,6 +79,10 @@ MCP tools:
 ## Migrations
 
 Successful `CREATE` / `ALTER` / `DROP` / `TRUNCATE` / `RENAME` statements on SQL connections are appended to a per-connection migration log (sidebar › Migrations), numbered like Flyway. Export them as a zip of `V001__create_table_users.sql` files or as one script, or **Apply to…** another connection to replay them in order (already-applied checksums are skipped). Turn capture off in Settings › General.
+
+## Tags and Dashboards links
+
+Give each connection tags (e.g. `QRGW, UAT`) in the connection dialog. The AI assistant matches your words against them, so "find the latest QRCode record in UAT" picks the right source instead of the active one. For OpenSearch connections, any query in an answer gets an **Open in Dashboards** button that opens Dev Tools with the request already loaded; set a Dashboards URL on the connection if the guessed one is wrong.
 
 ## AI assistant
 

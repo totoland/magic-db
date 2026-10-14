@@ -179,6 +179,100 @@ sleep 5
 	}
 }
 
+func TestSilentFailureExplains(t *testing.T) {
+	dir := t.TempDir()
+	fake := filepath.Join(dir, "kiro-cli")
+	// Exits 1 printing only routine noise, like a rejected API key does.
+	_ = os.WriteFile(fake, []byte("#!/bin/sh\necho '[INFO] kas.server.starting' >&2\necho '[ERROR] (node:1) ExperimentalWarning: SQLite is experimental' >&2\nexit 1\n"), 0o755)
+	var events []Event
+	if err := Turn(context.Background(), Config{Binary: fake, AgentDir: dir, MCPCommand: "/bin/true", WorkDir: dir}, "", "hi", Drain(&events)); err != nil {
+		t.Fatal(err)
+	}
+	last := events[len(events)-1]
+	if last.Type != "error" || !strings.Contains(last.Text, "API key was rejected") || !strings.Contains(last.Text, "Last output:") {
+		t.Errorf("unhelpful error: %+v", last)
+	}
+}
+
+func TestLooksLikeAPIKey(t *testing.T) {
+	for _, ok := range []string{"", "ksk_abcdefghijklmnop"} {
+		if !LooksLikeAPIKey(ok) {
+			t.Errorf("%q should pass", ok)
+		}
+	}
+	for _, bad := range []string{"ksk_secret_1", "secret", "sk-1234567890abcdef"} {
+		if LooksLikeAPIKey(bad) {
+			t.Errorf("%q should fail", bad)
+		}
+	}
+}
+
+func TestIdleWatchdogStopsSilentTurn(t *testing.T) {
+	// Shrink the thresholds for the test.
+	oldN, oldA := IdleNotice, IdleAbort
+	t.Cleanup(func() { setIdle(oldN, oldA) })
+	setIdle(300*time.Millisecond, 6*time.Second)
+
+	dir := t.TempDir()
+	fake := filepath.Join(dir, "kiro-cli")
+	// Connects, emits one event, then goes silent forever.
+	_ = os.WriteFile(fake, []byte("#!/bin/sh\nprintf '%s\\n' '{\"type\":\"sessionUpdate\",\"data\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"type\":\"text\",\"text\":\"hm\"}}}}'\nsleep 120\n"), 0o755)
+	var events []Event
+	start := time.Now()
+	if err := Turn(context.Background(), Config{Binary: fake, AgentDir: dir, MCPCommand: "/bin/true", WorkDir: dir}, "", "hi", Drain(&events)); err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(start); d > 20*time.Second {
+		t.Fatalf("watchdog did not fire promptly (%s)", d)
+	}
+	var sawNotice bool
+	for _, e := range events {
+		if e.Type == "log" && strings.Contains(e.Text, "still waiting") {
+			sawNotice = true
+		}
+	}
+	last := events[len(events)-1]
+	if !sawNotice {
+		t.Error("expected a 'still waiting' notice before giving up")
+	}
+	if last.Type != "error" || !strings.Contains(last.Text, "stopped responding") {
+		t.Errorf("expected an explanatory error, got %+v", last)
+	}
+}
+
+func TestSanitizeExtraDropsDuplicateFlags(t *testing.T) {
+	cases := map[string][]string{
+		// what the user actually had saved
+		"kiro-cli chat --no-interactive":                       nil,
+		"kiro-cli chat --no-interactive --v3":                  {"--v3"},
+		"kiro-cli --v3":                                        {"--v3"},
+		"kiro-cli --agent other --model x --v3":                {"--v3"},
+		"kiro-cli --output-format=text --trust-all-tools --v3": {"--v3"},
+		"kiro-cli --agent-engine v3 --effort high":             {"--agent-engine", "v3", "--effort", "high"},
+	}
+	for in, want := range cases {
+		_, extra := Config{Binary: in}.command()
+		got := sanitizeExtra(extra)
+		if strings.Join(got, " ") != strings.Join(want, " ") {
+			t.Errorf("%q -> %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestModelPlaceholdersIgnored(t *testing.T) {
+	for _, m := range []string{"", " ", "auto", "Default", "(default)"} {
+		if got := (Config{Model: m}).modelFlag(); got != "" {
+			t.Errorf("model %q should be ignored, got %q", m, got)
+		}
+		if BuildAgent(Config{Model: m}).Model != nil {
+			t.Errorf("agent model should be null for %q", m)
+		}
+	}
+	if (Config{Model: "claude-sonnet-4"}).modelFlag() != "claude-sonnet-4" {
+		t.Error("a real model name must be kept")
+	}
+}
+
 func TestSplitCommand(t *testing.T) {
 	cases := map[string][]string{
 		"":                                    nil,
@@ -294,6 +388,9 @@ EOF
 	}
 	if !strings.Contains(logs, "--v3") {
 		t.Errorf("extra flag from Binary not passed: %s", logs)
+	}
+	if n := strings.Count(logs, "--no-interactive"); n != 1 {
+		t.Errorf("--no-interactive passed %d times: %s", n, logs)
 	}
 	if !strings.Contains(logs, "--agent sqlmcp") || !strings.Contains(logs, "--resume-id prev-1") || !strings.Contains(logs, "--output-format stream-json") || !strings.Contains(logs, "--trust-tools=@sqlmcp") {
 		t.Errorf("args not passed: %s", logs)

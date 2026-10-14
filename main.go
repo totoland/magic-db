@@ -22,6 +22,7 @@ func main() {
 	addr := flag.String("addr", "0.0.0.0:3847", "HTTP listen address")
 	dataDir := flag.String("data", defaultDataDir(), "data directory")
 	mcpMode := flag.Bool("mcp", false, "run as MCP stdio server")
+	mcpHTTP := flag.String("mcp-http", "", "run only the MCP server over Streamable HTTP on this address (e.g. 127.0.0.1:3848)")
 	flag.Parse()
 
 	if err := os.MkdirAll(*dataDir, 0o700); err != nil {
@@ -32,6 +33,11 @@ func main() {
 		log.Fatal(err)
 	}
 	defer st.Close()
+
+	if *mcpHTTP != "" {
+		fmt.Printf("sqlmcp MCP (Streamable HTTP)  http://%s%s\n", *mcpHTTP, mcpserver.HTTPEndpoint)
+		log.Fatal(mcpserver.ServeStreamableHTTP(st, *mcpHTTP))
+	}
 
 	if *mcpMode || (len(flag.Args()) > 0 && flag.Args()[0] == "mcp") {
 		if err := mcpserver.ServeStdio(st); err != nil {
@@ -49,6 +55,7 @@ func main() {
 	srv.DefaultDataDir = defaultDataDir()
 	fmt.Printf("sqlmcp UI  http://%s\n", *addr)
 	fmt.Printf("MCP stdio  sqlmcp --mcp\n")
+	fmt.Printf("MCP http   http://%s%s\n", *addr, mcpserver.HTTPEndpoint)
 	log.Fatal(http.ListenAndServe(*addr, srv.Handler()))
 }
 

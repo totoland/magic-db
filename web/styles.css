@@ -152,6 +152,10 @@ dialog::backdrop { background: rgba(0,0,0,.6); }
 .rail-btn:hover { background: rgb(var(--zinc-800)); }
 .rail-btn.active { background: rgb(var(--zinc-800)); color: rgb(var(--zinc-100)); box-shadow: inset 3px 0 0 #2563eb; }
 
+/* Tag chips */
+.tag { display: inline-flex; align-items: center; border-radius: 6px; padding: 0 5px; font-size: 10px; line-height: 16px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: .02em; background: rgb(var(--zinc-800)); color: rgb(var(--zinc-300)); border: 1px solid rgb(var(--zinc-700)); white-space: nowrap; }
+.conn-pill .tag { background: rgb(0 0 0 / .12); border-color: rgb(0 0 0 / .18); color: inherit; }
+
 /* Chat */
 .chat-msg.user { margin-left: 2rem; }
 .chat-msg.user .bubble { background: rgb(37 99 235 / .18); border: 1px solid rgb(37 99 235 / .35); }
