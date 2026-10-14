@@ -9,7 +9,7 @@ Go SQL client in the TablePlus/DataGrip style, with an embedded MCP server.
 - SQL editor + result grid
 - Connections: SQLite, PostgreSQL, MySQL, SQL Server, Redis, OpenSearch, OceanBase OBKV
 - Table data browser with filters, sorting, pagination, Structure/Index views and a record detail panel
-- Per-connection colors, light/dark theme, embedded CPU/RAM footer
+- Per-connection colors, VS Code style themes (Dark+, Light+, Monokai, Dracula, Solarized, GitHub), embedded CPU/RAM footer
 - Flyway-style migration log: every DDL you run is captured as `V001__…sql`, exportable or replayable on another connection
 - AI assistant (Kiro CLI) confined to this app's MCP tools
 - Schema browser

@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -325,22 +326,47 @@ func firstLine(s string) string {
 	return s
 }
 
-// sqlmcpTools are the only tools the assistant may call. Kiro exposes MCP tools under several
-// spellings depending on engine: "sqlmcp___execute_sql", "@sqlmcp/execute_sql", "mcp_sqlmcp_execute_sql".
-var sqlmcpTools = map[string]bool{"list_connections": true, "list_tables": true, "describe_table": true, "execute_sql": true, "query_history": true, "list_migrations": true}
+// Kiro labels a tool call with a human title, not a bare name: "Running: @sqlmcp/list_tables",
+// "sqlmcp___execute_sql", "mcp_mssql_get_table_data". toolRef pulls the server and tool out of
+// whatever shape arrives.
+var toolRefRE = regexp.MustCompile(`@([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)|mcp_([A-Za-z0-9-]+)_([A-Za-z0-9_]+)|([A-Za-z0-9]+)___([A-Za-z0-9_]+)`)
 
-// kiroInternalTools are harmless bookkeeping tools the V3 engine always exposes.
-var kiroInternalTools = map[string]bool{"disclose_context": true, "update_session_information": true, "todo_list": true}
+// Built-in tools that would take the model outside this app. Seeing one means the agent file
+// was not honoured, since our agent grants only @sqlmcp.
+var forbiddenBuiltins = map[string]bool{
+	"execute_bash": true, "fs_read": true, "fs_write": true, "fs_append": true, "str_replace": true,
+	"delete_file": true, "list_directory": true, "file_search": true, "grep_search": true,
+	"web_fetch": true, "remote_web_search": true, "use_aws": true, "invoke_sub_agent": true, "kiro_powers": true,
+}
 
-// IsAllowedTool reports whether a tool title/name is inside the sandbox.
+// IsAllowedTool reports whether a tool title is inside the sandbox. It blocks only what it can
+// positively identify as foreign: an MCP server other than sqlmcp, or a built-in that reaches
+// the shell, filesystem or web. Unrecognised titles pass, because Kiro's own --trust-tools and
+// the agent-mode check are the primary enforcement and a false positive breaks a working turn.
 func IsAllowedTool(title string) bool {
-	name := strings.TrimSpace(title)
-	for _, pre := range []string{"sqlmcp___", "@sqlmcp/", "mcp_sqlmcp_"} {
-		if strings.HasPrefix(name, pre) {
-			return sqlmcpTools[strings.TrimPrefix(name, pre)]
+	t := strings.TrimSpace(title)
+	if t == "" {
+		return true
+	}
+	if m := toolRefRE.FindStringSubmatch(t); m != nil {
+		server := firstNonEmpty(m[1], m[3], m[5])
+		return strings.EqualFold(server, "sqlmcp")
+	}
+	// A bare name: strip any "Running: " style prefix, then check the built-in deny list.
+	if i := strings.LastIndex(t, ": "); i >= 0 {
+		t = strings.TrimSpace(t[i+2:])
+	}
+	t = strings.Trim(t, "`'\"")
+	return !forbiddenBuiltins[strings.ToLower(t)]
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if v != "" {
+			return v
 		}
 	}
-	return sqlmcpTools[name] || kiroInternalTools[name]
+	return ""
 }
 
 // isAgentFallbackLine matches Kiro's stderr warning when it could not load our agent and

@@ -5,12 +5,22 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>sqlmcp</title>
   <script>
-    // Apply theme before first paint to avoid a flash. Preference: "system" | "dark" | "light".
+    // Resolve the theme before first paint so there is no flash. The stored value is a
+    // theme id ("dark-plus", "monokai", …) or "system"; legacy "dark"/"light" still work.
     (function () {
+      var LEGACY = { dark: "dark-plus", light: "light-plus" };
+      var LIGHT = { "light-plus": 1, "solarized-light": 1, "github-light": 1 };
       var pref = "system";
-      try { pref = localStorage.getItem("sqlmcp.theme") || "system"; } catch (e) {}
-      var dark = pref === "system" ? window.matchMedia("(prefers-color-scheme: dark)").matches : pref === "dark";
-      document.documentElement.dataset.theme = dark ? "dark" : "light";
+      try { pref = JSON.parse(localStorage.getItem("sqlmcp.theme")) || "system"; } catch (e) {
+        try { pref = localStorage.getItem("sqlmcp.theme") || "system"; } catch (e2) {}
+      }
+      pref = LEGACY[pref] || pref || "system";
+      var skin = pref;
+      if (pref === "system") {
+        skin = window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark-plus" : "light-plus";
+      }
+      document.documentElement.dataset.skin = skin;
+      document.documentElement.dataset.theme = LIGHT[skin] ? "light" : "dark";
     })();
   </script>
   <script src="https://cdn.tailwindcss.com"></script>
@@ -23,6 +33,7 @@
           colors: {
             white: v("white"),
             ink: { 950: v("ink-950"), 900: v("ink-900"), 800: v("ink-800"), 700: v("ink-700") },
+            blue: { 400: v("blue-400"), 500: v("blue-500"), 600: v("blue-600") },
             zinc: {
               50: v("zinc-50"), 100: v("zinc-100"), 200: v("zinc-200"), 300: v("zinc-300"), 400: v("zinc-400"),
               500: v("zinc-500"), 600: v("zinc-600"), 700: v("zinc-700"), 800: v("zinc-800"), 900: v("zinc-900"), 950: v("zinc-950"),
@@ -243,18 +254,8 @@
       <div id="setGeneral" class="set-pane p-5 space-y-5 overflow-auto">
         <fieldset class="space-y-2">
           <legend class="text-xs text-zinc-400 mb-1">Theme</legend>
-          <div id="themeOptions" class="grid grid-cols-3 gap-2">
-            <label class="cursor-pointer rounded-lg border border-zinc-700 px-3 py-2 text-sm text-center has-[:checked]:border-blue-500 has-[:checked]:bg-blue-500/10 has-[:checked]:text-white">
-              <input type="radio" name="theme" value="system" class="sr-only" />System
-            </label>
-            <label class="cursor-pointer rounded-lg border border-zinc-700 px-3 py-2 text-sm text-center has-[:checked]:border-blue-500 has-[:checked]:bg-blue-500/10 has-[:checked]:text-white">
-              <input type="radio" name="theme" value="dark" class="sr-only" />Dark
-            </label>
-            <label class="cursor-pointer rounded-lg border border-zinc-700 px-3 py-2 text-sm text-center has-[:checked]:border-blue-500 has-[:checked]:bg-blue-500/10 has-[:checked]:text-white">
-              <input type="radio" name="theme" value="light" class="sr-only" />Light
-            </label>
-          </div>
-          <p class="text-xs text-zinc-500">System follows your OS appearance and switches automatically.</p>
+          <div id="themeOptions" class="grid grid-cols-2 sm:grid-cols-3 gap-2"></div>
+          <p class="text-xs text-zinc-500">System follows your OS appearance, switching between Dark+ and Light+.</p>
         </fieldset>
         <fieldset class="space-y-2">
           <legend class="text-xs text-zinc-400 mb-1">Migrations</legend>

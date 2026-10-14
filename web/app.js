@@ -1695,15 +1695,6 @@ $("setCapture").onchange = async (e) => { await saveSettings({ "migrations.captu
 
 // ---------- settings / theme ----------
 
-const THEMES = ["system", "dark", "light"];
-const systemDark = window.matchMedia("(prefers-color-scheme: dark)");
-function themePref() { const v = lsGet("theme", "system"); return THEMES.includes(v) ? v : "system"; }
-function applyTheme(pref) {
-  const dark = pref === "system" ? systemDark.matches : pref === "dark";
-  document.documentElement.dataset.theme = dark ? "dark" : "light";
-  state.tabs.forEach((t) => t.editor?.refresh());
-}
-systemDark.addEventListener("change", () => { if (themePref() === "system") applyTheme("system"); });
 function showSettingsTab(tab) {
   document.querySelectorAll(".set-tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
   $("setGeneral").classList.toggle("hidden", tab !== "general");
@@ -1716,8 +1707,7 @@ function showSettingsTab(tab) {
 document.querySelectorAll(".set-tab").forEach((b) => (b.onclick = () => showSettingsTab(b.dataset.tab)));
 
 function openSettings(tab = "general") {
-  const pref = themePref();
-  $("themeOptions").querySelectorAll("input[name=theme]").forEach((el) => (el.checked = el.value === pref));
+  renderThemeOptions();
   $("defaultLimit").value = String(state.defaultLimit);
   showSettingsTab(tab);
   $("settingsDialog").showModal();
@@ -1844,6 +1834,66 @@ async function renderMcpSettings() {
 $("themeOptions").addEventListener("change", (e) => { if (e.target.name === "theme") { lsSet("theme", e.target.value); applyTheme(e.target.value); } });
 $("defaultLimit").onchange = (e) => { state.defaultLimit = Number(e.target.value); lsSet("defaultLimit", state.defaultLimit); };
 
+// VS Code style themes. Each id matches a block in styles.css; swatches are only for the
+// picker. "system" follows the OS, switching between Dark+ and Light+.
+const THEMES = [
+  { id: "system", name: "System", kind: "auto", swatch: ["#1f1f1f", "#ffffff", "#0078d4"] },
+  { id: "dark-plus", name: "Dark+", kind: "dark", swatch: ["#1f1f1f", "#252526", "#569cd6"] },
+  { id: "light-plus", name: "Light+", kind: "light", swatch: ["#ffffff", "#f3f3f3", "#0000ff"] },
+  { id: "monokai", name: "Monokai", kind: "dark", swatch: ["#272822", "#1e1f1c", "#f92672"] },
+  { id: "dracula", name: "Dracula", kind: "dark", swatch: ["#282a36", "#21222c", "#ff79c6"] },
+  { id: "solarized-dark", name: "Solarized Dark", kind: "dark", swatch: ["#002b36", "#073642", "#268bd2"] },
+  { id: "solarized-light", name: "Solarized Light", kind: "light", swatch: ["#fdf6e3", "#eee8d5", "#268bd2"] },
+  { id: "github-dark", name: "GitHub Dark", kind: "dark", swatch: ["#0d1117", "#161b22", "#79c0ff"] },
+  { id: "github-light", name: "GitHub Light", kind: "light", swatch: ["#ffffff", "#f6f8fa", "#0969da"] },
+];
+const LEGACY_THEMES = { dark: "dark-plus", light: "light-plus" };
+const systemDark = window.matchMedia("(prefers-color-scheme: dark)");
+
+function themePref() {
+  const raw = lsGet("theme", "system");
+  const id = LEGACY_THEMES[raw] || raw;
+  return THEMES.some((t) => t.id === id) ? id : "system";
+}
+
+// resolveSkin turns the preference into a concrete theme id.
+function resolveSkin(pref) {
+  if (pref !== "system") return pref;
+  return systemDark.matches ? "dark-plus" : "light-plus";
+}
+
+function applyTheme(pref) {
+  const skin = resolveSkin(pref);
+  const meta = THEMES.find((t) => t.id === skin);
+  document.documentElement.dataset.skin = skin;
+  document.documentElement.dataset.theme = meta?.kind === "light" ? "light" : "dark";
+  renderThemeOptions();
+  state.tabs.forEach((t) => t.editor?.refresh());
+}
+
+systemDark.addEventListener("change", () => { if (themePref() === "system") applyTheme("system"); });
+
+function renderThemeOptions() {
+  const box = $("themeOptions");
+  if (!box) return;
+  const pref = themePref();
+  const active = resolveSkin(pref);
+  box.innerHTML = THEMES.map((t) => {
+    const on = t.id === pref;
+    const sub = t.id === "system" ? `follows OS · ${THEMES.find((x) => x.id === active)?.name}` : t.kind;
+    return `<button type="button" class="theme-card ${on ? "active" : ""}" data-theme="${t.id}" title="${escapeHtml(t.name)}">
+      <span class="theme-swatch">${t.swatch.map((c) => `<i style="background:${c}"></i>`).join("")}</span>
+      <span class="min-w-0"><span class="block truncate">${escapeHtml(t.name)}</span><span class="block text-[10px] text-zinc-500 truncate">${escapeHtml(sub)}</span></span>
+    </button>`;
+  }).join("");
+  box.querySelectorAll(".theme-card").forEach((b) => (b.onclick = () => {
+    lsSet("theme", b.dataset.theme);
+    applyTheme(b.dataset.theme);
+  }));
+}
+
+$("defaultLimit").onchange = (e) => { state.defaultLimit = Number(e.target.value); lsSet("defaultLimit", state.defaultLimit); };
+
 // ---------- stats footer ----------
 
 function fmtUptime(sec) {
@@ -1870,9 +1920,7 @@ async function pollStats() {
 // ---------- boot ----------
 
 (async function boot() {
-  const t = lsGet("theme", "system");
-  if (!THEMES.includes(t)) lsSet("theme", "system");
-  applyTheme(themePref());
+  applyTheme(themePref()); // normalises legacy "dark"/"light" values on the way through
   state.collapsed = lsGet("collapsed", {});
   state.sidebarHidden = lsGet("sidebarHidden", false);
   state.defaultLimit = LIMITS.includes(lsGet("defaultLimit", 100)) ? lsGet("defaultLimit", 100) : 100;

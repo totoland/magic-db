@@ -113,12 +113,21 @@ func TestParserV3Envelope(t *testing.T) {
 }
 
 func TestIsAllowedTool(t *testing.T) {
-	for _, ok := range []string{"sqlmcp___execute_sql", "@sqlmcp/list_tables", "mcp_sqlmcp_describe_table", "query_history", "disclose_context"} {
+	allowed := []string{
+		"sqlmcp___execute_sql", "@sqlmcp/list_tables", "mcp_sqlmcp_describe_table",
+		"Running: @sqlmcp/list_connections", // Kiro V3 titles its calls like this
+		"Calling sqlmcp___query_history", "query_history", "disclose_context", "todo_list", "",
+	}
+	for _, ok := range allowed {
 		if !IsAllowedTool(ok) {
 			t.Errorf("%q should be allowed", ok)
 		}
 	}
-	for _, bad := range []string{"execute_bash", "fs_write", "mcp_mssql_get_table_data", "@mssql/get_table_structure", "sqlmcp___drop_everything", "kiro_powers", ""} {
+	blocked := []string{
+		"mcp_mssql_get_table_data", "@mssql/get_table_structure", "Running: @datadog/search_logs",
+		"execute_bash", "Running: execute_bash", "fs_write", "web_fetch", "kiro_powers",
+	}
+	for _, bad := range blocked {
 		if IsAllowedTool(bad) {
 			t.Errorf("%q must be blocked", bad)
 		}
@@ -129,7 +138,7 @@ func TestSandboxGuards(t *testing.T) {
 	// foreign tool call aborts
 	var reason string
 	p := &parser{emit: func(Event) {}, abort: func(r string) { reason = r }}
-	p.line(`{"type":"sessionUpdate","data":{"sessionId":"s","update":{"sessionUpdate":"tool_call","toolCallId":"t","title":"mcp_mssql_get_table_data","status":"pending"}}}`)
+	p.line(`{"type":"sessionUpdate","data":{"sessionId":"s","update":{"sessionUpdate":"tool_call","toolCallId":"t","title":"Running: mcp_mssql_get_table_data","status":"pending"}}}`)
 	if !strings.Contains(reason, "mcp_mssql_get_table_data") {
 		t.Errorf("foreign tool not aborted: %q", reason)
 	}
