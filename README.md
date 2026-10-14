@@ -2,6 +2,8 @@
 
 Go SQL client in the TablePlus/DataGrip style, with an embedded MCP server.
 
+![sqlmcp UI: table browser with filters, record detail panel and the connection dialog showing drivers, tags and colors](assets/screenshot.png)
+
 ## Features
 
 - SQL editor + result grid
