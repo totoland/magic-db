@@ -40,6 +40,9 @@ const (
 	KeyModel    = "chat.kiroModel"
 	KeyEnabled  = "chat.enabled"
 	KeyAgentDir = "chat.agentDir"
+	// KeyTransport selects how the assistant reaches the model: "cli" (spawn kiro-cli,
+	// the default) or "direct" (HTTPS to the Kiro backend, far faster, personal use only).
+	KeyTransport = "chat.transport"
 )
 
 // Config is everything needed to spawn one chat turn.
@@ -53,7 +56,12 @@ type Config struct {
 	MCPArgs    []string
 	// WorkDir is the cwd for kiro-cli; sessions are scoped per directory, so keep it stable.
 	WorkDir string
+	// Transport is "cli" (default) or "direct".
+	Transport string
 }
+
+// UseDirect reports whether the direct HTTPS transport is selected.
+func (c Config) UseDirect() bool { return strings.EqualFold(strings.TrimSpace(c.Transport), "direct") }
 
 // command splits the Binary setting into executable + leading arguments, so a value like
 // "kiro-cli --v3" or "/opt/kiro/kiro-cli --agent-engine v3" works. Quotes are honoured.

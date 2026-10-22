@@ -71,12 +71,14 @@ type Migration struct {
 
 // ChatThread is one AI conversation; KiroSessionID lets follow-up turns resume the CLI session.
 type ChatThread struct {
-	ID            int64     `json:"id"`
-	Title         string    `json:"title"`
-	ConnectionID  string    `json:"connectionId,omitempty"`
-	KiroSessionID string    `json:"kiroSessionId,omitempty"`
-	CreatedAt     time.Time `json:"createdAt"`
-	UpdatedAt     time.Time `json:"updatedAt"`
+	ID            int64  `json:"id"`
+	Title         string `json:"title"`
+	ConnectionID  string `json:"connectionId,omitempty"`
+	KiroSessionID string `json:"kiroSessionId,omitempty"`
+	// QHistory is the Kiro/Q conversation history for the direct transport (JSON array).
+	QHistory  string    `json:"-"`
+	CreatedAt time.Time `json:"createdAt"`
+	UpdatedAt time.Time `json:"updatedAt"`
 }
 
 type ChatMessage struct {
@@ -194,7 +196,10 @@ CREATE TABLE IF NOT EXISTS saved_queries (
 	if err := s.addColumnIfMissing("connections", "tags", "TEXT"); err != nil {
 		return err
 	}
-	return s.addColumnIfMissing("connections", "dashboard_url", "TEXT")
+	if err := s.addColumnIfMissing("connections", "dashboard_url", "TEXT"); err != nil {
+		return err
+	}
+	return s.addColumnIfMissing("chat_threads", "q_history", "TEXT")
 }
 
 // addColumnIfMissing is the only migration mechanism: schema changes must be additive.
@@ -602,7 +607,7 @@ func (s *Store) CreateChatThread(title, connID string) (ChatThread, error) {
 }
 
 func (s *Store) ListChatThreads() ([]ChatThread, error) {
-	rows, err := s.db.Query(`SELECT id,title,connection_id,kiro_session_id,created_at,updated_at FROM chat_threads ORDER BY updated_at DESC LIMIT 200`)
+	rows, err := s.db.Query(`SELECT id,title,connection_id,kiro_session_id,q_history,created_at,updated_at FROM chat_threads ORDER BY updated_at DESC LIMIT 200`)
 	if err != nil {
 		return nil, err
 	}
@@ -619,7 +624,7 @@ func (s *Store) ListChatThreads() ([]ChatThread, error) {
 }
 
 func (s *Store) GetChatThread(id int64) (ChatThread, error) {
-	return scanThread(s.db.QueryRow(`SELECT id,title,connection_id,kiro_session_id,created_at,updated_at FROM chat_threads WHERE id=?`, id))
+	return scanThread(s.db.QueryRow(`SELECT id,title,connection_id,kiro_session_id,q_history,created_at,updated_at FROM chat_threads WHERE id=?`, id))
 }
 
 func (s *Store) UpdateChatThread(id int64, title, kiroSessionID string) error {
@@ -637,6 +642,12 @@ func (s *Store) UpdateChatThread(id int64, title, kiroSessionID string) error {
 		return err
 	}
 	_, err := s.db.Exec(`UPDATE chat_threads SET updated_at=? WHERE id=?`, now, id)
+	return err
+}
+
+// SetChatHistory stores the direct-transport conversation history for a thread.
+func (s *Store) SetChatHistory(id int64, history string) error {
+	_, err := s.db.Exec(`UPDATE chat_threads SET q_history=?, updated_at=? WHERE id=?`, history, time.Now().UTC().Format(time.RFC3339Nano), id)
 	return err
 }
 
@@ -682,12 +693,12 @@ func (s *Store) ListChatMessages(threadID int64) ([]ChatMessage, error) {
 
 func scanThread(sc scanner) (ChatThread, error) {
 	var t ChatThread
-	var conn, sess sql.NullString
+	var conn, sess, hist sql.NullString
 	var created, updated string
-	if err := sc.Scan(&t.ID, &t.Title, &conn, &sess, &created, &updated); err != nil {
+	if err := sc.Scan(&t.ID, &t.Title, &conn, &sess, &hist, &created, &updated); err != nil {
 		return ChatThread{}, err
 	}
-	t.ConnectionID, t.KiroSessionID = conn.String, sess.String
+	t.ConnectionID, t.KiroSessionID, t.QHistory = conn.String, sess.String, hist.String
 	t.CreatedAt, _ = time.Parse(time.RFC3339Nano, created)
 	t.UpdatedAt, _ = time.Parse(time.RFC3339Nano, updated)
 	return t, nil

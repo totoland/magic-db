@@ -587,6 +587,7 @@ func (s *Server) chatConfig() chat.Config {
 		APIKey:     s.Store.GetSetting(chat.KeyAPIKey, ""),
 		Model:      s.Store.GetSetting(chat.KeyModel, ""),
 		AgentDir:   s.Store.GetSetting(chat.KeyAgentDir, ""),
+		Transport:  s.Store.GetSetting(chat.KeyTransport, "cli"),
 		MCPCommand: exe,
 		MCPArgs:    args,
 		WorkDir:    s.DataDir,
@@ -601,11 +602,19 @@ func (s *Server) chatStatus(w http.ResponseWriter, r *http.Request) {
 		_, writeErr = chat.EnsureAgent(cfg) // write first so the status below reflects the new file
 	}
 	st := chat.CheckStatus(r.Context(), cfg)
+	if cfg.UseDirect() {
+		ok, detail := chat.DirectStatus(r.Context())
+		st.Ready, st.Problem = ok, ""
+		st.Identity = detail
+		if !ok {
+			st.Problem = detail
+		}
+	}
 	if writeErr != nil {
 		st.Problem = "could not write agent file: " + writeErr.Error()
 		st.Ready = false
 	}
-	writeJSON(w, 200, map[string]any{"status": st, "tempBuild": tempBuild, "mcpCommand": cfg.MCPCommand, "mcpArgs": cfg.MCPArgs, "model": cfg.Model})
+	writeJSON(w, 200, map[string]any{"status": st, "tempBuild": tempBuild, "mcpCommand": cfg.MCPCommand, "mcpArgs": cfg.MCPArgs, "model": cfg.Model, "transport": cfg.Transport})
 }
 
 func (s *Server) listChatThreads(w http.ResponseWriter, _ *http.Request) {
@@ -770,8 +779,30 @@ func (s *Server) chatSend(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
+	cfg := s.chatConfig()
 	var turnErr string
-	if err := chat.Turn(ctx, s.chatConfig(), thread.KiroSessionID, prompt, send); err != nil {
+	if cfg.UseDirect() {
+		// Direct transport: one HTTPS call per round, tools run in this process.
+		var hist []map[string]any
+		if thread.QHistory != "" {
+			_ = json.Unmarshal([]byte(thread.QHistory), &hist)
+		}
+		next, err := chat.DirectTurn(ctx, cfg, mcpserver.New(s.Store), hist, prompt, send)
+		if err != nil {
+			turnErr = err.Error()
+			if ctx.Err() == nil {
+				send(chat.Event{Type: "error", Text: turnErr})
+			}
+		}
+		if n := len(next); n > 0 {
+			if n > 40 { // keep the tail so the context stays bounded
+				next = next[n-40:]
+			}
+			if b, err := json.Marshal(next); err == nil {
+				_ = s.Store.SetChatHistory(id, string(b))
+			}
+		}
+	} else if err := chat.Turn(ctx, cfg, thread.KiroSessionID, prompt, send); err != nil {
 		turnErr = err.Error()
 		if ctx.Err() == nil {
 			send(chat.Event{Type: "error", Text: turnErr})

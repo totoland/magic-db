@@ -1658,6 +1658,8 @@ async function saveSettings(patch) {
 async function renderAiSettings() {
   await loadSettings();
   $("aiEnabled").checked = state.settings["chat.enabled"] !== "0";
+  const transport = state.settings["chat.transport"] || "cli";
+  $("aiTransport").querySelectorAll("input[name=transport]").forEach((el) => (el.checked = el.value === transport));
   $("aiBinary").value = state.settings["chat.kiroBinary"] || "";
   $("aiModel").value = state.settings["chat.kiroModel"] || "";
   $("aiApiKey").value = "";
@@ -1671,7 +1673,7 @@ async function renderAiSettings() {
     $("aiStatus").innerHTML = `
       <div class="flex items-start gap-2"><span class="${st.ready ? "text-emerald-500" : "text-amber-400"}">${icon(st.ready ? "check" : "information-circle", "w-4 h-4")}</span>
       <div class="space-y-0.5 min-w-0">
-        <div class="text-zinc-200">${st.ready ? "Ready" : "Not ready"} · ${escapeHtml(st.version || (st.found ? "kiro-cli found" : "kiro-cli not found"))}</div>
+        <div class="text-zinc-200">${st.ready ? "Ready" : "Not ready"} · ${r.transport === "direct" ? "direct HTTPS to the Kiro backend" : escapeHtml(st.version || (st.found ? "kiro-cli found" : "kiro-cli not found"))}</div>
         <div>Auth: ${st.loggedIn ? `logged in${st.identity ? ` (${escapeHtml(st.identity)})` : ""}` : st.hasApiKey ? "API key" : "none"}${st.hasApiKey && st.loggedIn ? " + API key" : ""}</div>
         <div class="font-mono truncate">${escapeHtml(st.binary)}</div>
         ${st.problem ? `<div class="text-amber-400">${escapeHtml(st.problem)}</div>` : ""}
@@ -1679,6 +1681,13 @@ async function renderAiSettings() {
       </div></div>`;
   } catch (err) { $("aiStatus").innerHTML = `<span class="text-rose-400">${escapeHtml(err.message)}</span>`; }
 }
+$("aiTransport").addEventListener("change", async (e) => {
+  if (e.target.name !== "transport") return;
+  await saveSettings({ "chat.transport": e.target.value });
+  state.chat.status = null;
+  renderAiSettings();
+  refreshChatStatus();
+});
 $("aiEnabled").onchange = async (e) => { await saveSettings({ "chat.enabled": e.target.checked ? "1" : "0" }); refreshChatStatus(); };
 $("aiBinary").onchange = async (e) => { await saveSettings({ "chat.kiroBinary": e.target.value }); renderAiSettings(); };
 $("aiModel").onchange = async (e) => { await saveSettings({ "chat.kiroModel": e.target.value }); };

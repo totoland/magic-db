@@ -281,6 +281,20 @@
       <div id="setAi" class="set-pane p-5 space-y-5 overflow-auto hidden">
         <div id="aiStatus" class="rounded-lg border border-zinc-800 px-3 py-2 text-xs text-zinc-400">Checking Kiro CLI…</div>
         <label class="flex items-center gap-2 text-sm text-zinc-300"><input type="checkbox" id="aiEnabled" class="rounded border-zinc-700" /> Enable the AI assistant</label>
+        <fieldset class="space-y-2">
+          <legend class="text-xs text-zinc-400 mb-1">Transport</legend>
+          <div id="aiTransport" class="grid grid-cols-2 gap-2">
+            <label class="cursor-pointer rounded-lg border border-zinc-700 px-3 py-2 text-sm has-[:checked]:border-blue-500 has-[:checked]:bg-blue-500/10 has-[:checked]:text-white">
+              <input type="radio" name="transport" value="cli" class="sr-only" />Kiro CLI
+              <span class="block text-[11px] text-zinc-500">Spawns kiro-cli per message. Slow to start (~30s).</span>
+            </label>
+            <label class="cursor-pointer rounded-lg border border-zinc-700 px-3 py-2 text-sm has-[:checked]:border-blue-500 has-[:checked]:bg-blue-500/10 has-[:checked]:text-white">
+              <input type="radio" name="transport" value="direct" class="sr-only" />Direct (experimental)
+              <span class="block text-[11px] text-zinc-500">Calls the Kiro backend over HTTPS with your SSO token. ~3s, tools run in-process.</span>
+            </label>
+          </div>
+          <p class="text-xs text-zinc-500">Direct mode uses a private API under your own Kiro subscription. Personal use; it is not enabled by default.</p>
+        </fieldset>
         <fieldset class="space-y-1">
           <legend class="text-xs text-zinc-400 mb-1">Kiro API key</legend>
           <div class="flex gap-2">
