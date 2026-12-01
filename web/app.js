@@ -1352,8 +1352,8 @@ async function refreshChatStatus() {
     state.chat.status = r;
     const st = r.status;
     if (state.settings["chat.enabled"] === "0") setChatNotice("AI assistant is disabled in Settings › AI.");
-    else if (!st.ready) setChatNotice(st.problem || "Kiro CLI is not ready.");
-    else if (r.tempBuild) setChatNotice("This instance runs via go run: the agent's MCP server path is temporary. Build the binary (go build -o sqlmcp .) so Kiro can start it reliably.");
+    else if (!st.ready) setChatNotice(st.problem || "The AI assistant is not configured; check Settings › AI.");
+    else if (r.tempBuild && (r.transport || "cli") === "cli") setChatNotice("This instance runs via go run: the agent's MCP server path is temporary. Build the binary (go build -o sqlmcp .) so Kiro can start it reliably.");
     else setChatNotice("");
   } catch (err) { setChatNotice(err.message); }
 }
@@ -1655,38 +1655,81 @@ async function saveSettings(patch) {
   state.settings = await api("/api/settings", { method: "PUT", body: JSON.stringify(patch) });
 }
 
+// One entry per transport. Everything the AI settings pane needs to know about a transport
+// lives here, so adding another one is a row plus a radio in index.html.
+const TRANSPORTS = {
+  cli: { label: "Kiro CLI", note: "Each message starts kiro-cli, which boots its agent server first; expect ~30s before the first word." },
+  direct: { label: "Kiro direct", note: "Direct mode uses a private API under your own Kiro subscription. Personal use; it is not enabled by default." },
+  openai: {
+    label: "OpenAI",
+    note: "Works with any endpoint that speaks the OpenAI chat-completions API.",
+    keys: { base: "chat.openaiBaseUrl", model: "chat.openaiModel", key: "chat.openaiApiKey" },
+    defaults: { base: "https://api.openai.com/v1", model: "gpt-4o" },
+    keyPlaceholder: "sk-…",
+  },
+  anthropic: {
+    label: "Anthropic",
+    note: "Works with any endpoint that speaks the Anthropic messages API.",
+    keys: { base: "chat.anthropicBaseUrl", model: "chat.anthropicModel", key: "chat.anthropicApiKey" },
+    defaults: { base: "https://api.anthropic.com", model: "claude-sonnet-4-5" },
+    keyPlaceholder: "sk-ant-…",
+  },
+};
+function currentTransport() {
+  const t = state.settings["chat.transport"] || "cli";
+  return TRANSPORTS[t] ? t : "cli";
+}
+
 async function renderAiSettings() {
   await loadSettings();
   $("aiEnabled").checked = state.settings["chat.enabled"] !== "0";
-  const transport = state.settings["chat.transport"] || "cli";
+  const transport = currentTransport();
+  const spec = TRANSPORTS[transport];
   $("aiTransport").querySelectorAll("input[name=transport]").forEach((el) => (el.checked = el.value === transport));
+  $("aiTransportNote").textContent = spec.note;
+  $("aiKiroSettings").classList.toggle("hidden", !!spec.keys);
+  $("aiProviderSettings").classList.toggle("hidden", !spec.keys);
   $("aiBinary").value = state.settings["chat.kiroBinary"] || "";
   $("aiModel").value = state.settings["chat.kiroModel"] || "";
   $("aiApiKey").value = "";
   $("aiApiKeyState").textContent = state.settings["chat.kiroApiKeySet"] ? "A key is saved. Enter a new one to replace it." : "No key saved.";
-  $("aiStatus").innerHTML = `<span class="text-zinc-500">Checking Kiro CLI…</span>`;
+  if (spec.keys) {
+    $("aiProviderName").textContent = spec.label;
+    $("aiProviderBaseUrl").value = state.settings[spec.keys.base] || "";
+    $("aiProviderBaseUrl").placeholder = spec.defaults.base;
+    $("aiProviderModel").value = state.settings[spec.keys.model] || "";
+    $("aiProviderModel").placeholder = spec.defaults.model;
+    $("aiProviderKey").value = "";
+    $("aiProviderKey").placeholder = spec.keyPlaceholder;
+    $("aiProviderKeyState").textContent = state.settings[spec.keys.key + "Set"] ? "A key is saved. Enter a new one to replace it." : "No key saved.";
+  }
+  $("aiStatus").innerHTML = `<span class="text-zinc-500">Checking ${escapeHtml(spec.label)}…</span>`;
   try {
     const r = await api("/api/chat/status");
     state.chat.status = r;
     const st = r.status;
     $("aiAgentPath").textContent = st.agentPath || "";
+    const what = transport === "cli" ? escapeHtml(st.version || (st.found ? "kiro-cli found" : "kiro-cli not found")) : escapeHtml(st.identity || spec.label);
     $("aiStatus").innerHTML = `
       <div class="flex items-start gap-2"><span class="${st.ready ? "text-emerald-500" : "text-amber-400"}">${icon(st.ready ? "check" : "information-circle", "w-4 h-4")}</span>
       <div class="space-y-0.5 min-w-0">
-        <div class="text-zinc-200">${st.ready ? "Ready" : "Not ready"} · ${r.transport === "direct" ? "direct HTTPS to the Kiro backend" : escapeHtml(st.version || (st.found ? "kiro-cli found" : "kiro-cli not found"))}</div>
-        <div>Auth: ${st.loggedIn ? `logged in${st.identity ? ` (${escapeHtml(st.identity)})` : ""}` : st.hasApiKey ? "API key" : "none"}${st.hasApiKey && st.loggedIn ? " + API key" : ""}</div>
+        <div class="text-zinc-200">${st.ready ? "Ready" : "Not ready"} · ${what}</div>
+        ${transport === "cli" ? `<div>Auth: ${st.loggedIn ? `logged in${st.identity ? ` (${escapeHtml(st.identity)})` : ""}` : st.hasApiKey ? "API key" : "none"}${st.hasApiKey && st.loggedIn ? " + API key" : ""}</div>` : `<div>Auth: ${st.hasApiKey ? "API key" : "none (local endpoint)"}</div>`}
         <div class="font-mono truncate">${escapeHtml(st.binary)}</div>
         ${st.problem ? `<div class="text-amber-400">${escapeHtml(st.problem)}</div>` : ""}
-        ${r.tempBuild ? `<div class="text-amber-400">Running via go run: build a stable binary (go build -o sqlmcp .) so the agent's MCP server path survives restarts.</div>` : ""}
+        ${r.tempBuild && transport === "cli" ? `<div class="text-amber-400">Running via go run: build a stable binary (go build -o sqlmcp .) so the agent's MCP server path survives restarts.</div>` : ""}
       </div></div>`;
   } catch (err) { $("aiStatus").innerHTML = `<span class="text-rose-400">${escapeHtml(err.message)}</span>`; }
 }
-$("aiTransport").addEventListener("change", async (e) => {
-  if (e.target.name !== "transport") return;
-  await saveSettings({ "chat.transport": e.target.value });
+async function saveAiSetting(patch) {
+  await saveSettings(patch);
   state.chat.status = null;
-  renderAiSettings();
+  await renderAiSettings();
   refreshChatStatus();
+}
+$("aiTransport").addEventListener("change", (e) => {
+  if (e.target.name !== "transport") return;
+  saveAiSetting({ "chat.transport": e.target.value });
 });
 $("aiEnabled").onchange = async (e) => { await saveSettings({ "chat.enabled": e.target.checked ? "1" : "0" }); refreshChatStatus(); };
 $("aiBinary").onchange = async (e) => { await saveSettings({ "chat.kiroBinary": e.target.value }); renderAiSettings(); };
@@ -1694,12 +1737,19 @@ $("aiModel").onchange = async (e) => { await saveSettings({ "chat.kiroModel": e.
 $("aiApiKeySave").onclick = async () => {
   const v = $("aiApiKey").value.trim();
   if (!v) return;
-  await saveSettings({ "chat.kiroApiKey": v });
-  await renderAiSettings();
-  state.chat.status = null; refreshChatStatus();
+  await saveAiSetting({ "chat.kiroApiKey": v });
 };
-$("aiApiKeyClear").onclick = async () => { await saveSettings({ "chat.kiroApiKey": "" }); await renderAiSettings(); state.chat.status = null; refreshChatStatus(); };
+$("aiApiKeyClear").onclick = () => saveAiSetting({ "chat.kiroApiKey": "" });
 $("aiWriteAgent").onclick = async () => { await api("/api/chat/status?writeAgent=1"); renderAiSettings(); };
+// Provider fields write to whichever provider is selected, so both keep their own settings.
+const providerKeys = () => TRANSPORTS[currentTransport()].keys;
+$("aiProviderBaseUrl").onchange = (e) => saveAiSetting({ [providerKeys().base]: e.target.value });
+$("aiProviderModel").onchange = (e) => saveAiSetting({ [providerKeys().model]: e.target.value });
+$("aiProviderKeySave").onclick = () => {
+  const v = $("aiProviderKey").value.trim();
+  if (v) saveAiSetting({ [providerKeys().key]: v });
+};
+$("aiProviderKeyClear").onclick = () => saveAiSetting({ [providerKeys().key]: "" });
 $("setCapture").onchange = async (e) => { await saveSettings({ "migrations.capture": e.target.checked ? "1" : "0" }); if (state.sideTab === "migrations") renderMigrations(); };
 
 // ---------- settings / theme ----------

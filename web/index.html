@@ -289,32 +289,68 @@
               <span class="block text-[11px] text-zinc-500">Spawns kiro-cli per message. Slow to start (~30s).</span>
             </label>
             <label class="cursor-pointer rounded-lg border border-zinc-700 px-3 py-2 text-sm has-[:checked]:border-blue-500 has-[:checked]:bg-blue-500/10 has-[:checked]:text-white">
-              <input type="radio" name="transport" value="direct" class="sr-only" />Direct (experimental)
+              <input type="radio" name="transport" value="direct" class="sr-only" />Kiro direct (experimental)
               <span class="block text-[11px] text-zinc-500">Calls the Kiro backend over HTTPS with your SSO token. ~3s, tools run in-process.</span>
             </label>
+            <label class="cursor-pointer rounded-lg border border-zinc-700 px-3 py-2 text-sm has-[:checked]:border-blue-500 has-[:checked]:bg-blue-500/10 has-[:checked]:text-white">
+              <input type="radio" name="transport" value="openai" class="sr-only" />OpenAI compatible
+              <span class="block text-[11px] text-zinc-500">Any <code>/chat/completions</code> endpoint: OpenAI, Azure, OpenRouter, LiteLLM, Ollama.</span>
+            </label>
+            <label class="cursor-pointer rounded-lg border border-zinc-700 px-3 py-2 text-sm has-[:checked]:border-blue-500 has-[:checked]:bg-blue-500/10 has-[:checked]:text-white">
+              <input type="radio" name="transport" value="anthropic" class="sr-only" />Anthropic compatible
+              <span class="block text-[11px] text-zinc-500">Any <code>/v1/messages</code> endpoint: Anthropic or a gateway in front of it.</span>
+            </label>
           </div>
-          <p class="text-xs text-zinc-500">Direct mode uses a private API under your own Kiro subscription. Personal use; it is not enabled by default.</p>
+          <p id="aiTransportNote" class="text-xs text-zinc-500"></p>
         </fieldset>
-        <fieldset class="space-y-1">
-          <legend class="text-xs text-zinc-400 mb-1">Kiro API key</legend>
-          <div class="flex gap-2">
-            <input id="aiApiKey" type="password" autocomplete="off" spellcheck="false" placeholder="ksk_…" class="tb-input flex-1 font-mono" />
-            <button type="button" id="aiApiKeySave" class="tb-btn">Save</button>
-            <button type="button" id="aiApiKeyClear" class="tb-btn text-rose-400">Clear</button>
+
+        <div id="aiProviderSettings" class="space-y-3 hidden">
+          <fieldset class="space-y-1">
+            <legend class="text-xs text-zinc-400 mb-1"><span id="aiProviderName">Provider</span> endpoint</legend>
+            <div class="grid grid-cols-2 gap-3">
+              <label class="block text-xs text-zinc-400">Base URL<input id="aiProviderBaseUrl" class="tb-input w-full mt-1 font-mono" spellcheck="false" /></label>
+              <label class="block text-xs text-zinc-400">Model<input id="aiProviderModel" class="tb-input w-full mt-1 font-mono" spellcheck="false" /></label>
+            </div>
+            <p class="text-xs text-zinc-500">Both are overrides: leave either empty to use the default shown as the placeholder. The base URL may be a host, a host with <code>/v1</code>, or the full path — the missing part is filled in.</p>
+          </fieldset>
+          <fieldset class="space-y-1">
+            <legend class="text-xs text-zinc-400 mb-1">API key</legend>
+            <div class="flex gap-2">
+              <input id="aiProviderKey" type="password" autocomplete="off" spellcheck="false" placeholder="sk-…" class="tb-input flex-1 font-mono" />
+              <button type="button" id="aiProviderKeySave" class="tb-btn">Save</button>
+              <button type="button" id="aiProviderKeyClear" class="tb-btn text-rose-400">Clear</button>
+            </div>
+            <p id="aiProviderKeyState" class="text-xs text-zinc-500"></p>
+            <p class="text-xs text-zinc-500">Stored in <code>app.db</code> like connection passwords and sent only to the base URL above. A local endpoint (localhost) needs no key.</p>
+          </fieldset>
+          <div class="rounded-lg border border-zinc-800 p-3 text-xs text-zinc-400 space-y-1.5">
+            <div class="text-zinc-300">How it is sandboxed</div>
+            <p>The model is offered this app's MCP tools and nothing else (list tables, describe, run queries, history, migrations), and they run inside this process — there is no shell, file or web access to grant. Write statements still require a writable connection and <code>allow_write</code>. Your schema, queries and results do go to the endpoint you configure above.</p>
           </div>
-          <p id="aiApiKeyState" class="text-xs text-zinc-500"></p>
-          <p class="text-xs text-zinc-500">Create a key at <span class="font-mono text-zinc-300">app.kiro.dev</span> (Pro subscriptions). It is passed to the CLI as <code>KIRO_API_KEY</code> for each request and stored in <code>app.db</code> like connection passwords. Leave empty to use <code>kiro-cli login</code>.</p>
-        </fieldset>
-        <div class="grid grid-cols-2 gap-3">
-          <label class="block text-xs text-zinc-400">kiro-cli command<input id="aiBinary" class="tb-input w-full mt-1 font-mono" placeholder="kiro-cli  (flags allowed, e.g. kiro-cli --v3)" /></label>
-          <label class="block text-xs text-zinc-400">Model (optional)<input id="aiModel" class="tb-input w-full mt-1 font-mono" placeholder="default" /></label>
         </div>
-        <div class="rounded-lg border border-zinc-800 p-3 text-xs text-zinc-400 space-y-1.5">
-          <div class="text-zinc-300">How it is sandboxed</div>
-          <p>Each message runs <code>kiro-cli chat --no-interactive --agent sqlmcp</code>. The <code>sqlmcp</code> agent is generated by this app with <code>"tools": ["@sqlmcp"]</code>, so the model can only call this app's MCP tools (list tables, describe, run queries, history, migrations). No shell, file or web access. Write statements still require a writable connection.</p>
-          <div class="flex items-center gap-2 pt-1">
-            <button type="button" id="aiWriteAgent" class="tb-btn">Rewrite agent file</button>
-            <span id="aiAgentPath" class="font-mono text-zinc-500 truncate"></span>
+
+        <div id="aiKiroSettings" class="space-y-5">
+          <fieldset class="space-y-1">
+            <legend class="text-xs text-zinc-400 mb-1">Kiro API key</legend>
+            <div class="flex gap-2">
+              <input id="aiApiKey" type="password" autocomplete="off" spellcheck="false" placeholder="ksk_…" class="tb-input flex-1 font-mono" />
+              <button type="button" id="aiApiKeySave" class="tb-btn">Save</button>
+              <button type="button" id="aiApiKeyClear" class="tb-btn text-rose-400">Clear</button>
+            </div>
+            <p id="aiApiKeyState" class="text-xs text-zinc-500"></p>
+            <p class="text-xs text-zinc-500">Create a key at <span class="font-mono text-zinc-300">app.kiro.dev</span> (Pro subscriptions). It is passed to the CLI as <code>KIRO_API_KEY</code> for each request and stored in <code>app.db</code> like connection passwords. Leave empty to use <code>kiro-cli login</code>.</p>
+          </fieldset>
+          <div class="grid grid-cols-2 gap-3">
+            <label class="block text-xs text-zinc-400">kiro-cli command<input id="aiBinary" class="tb-input w-full mt-1 font-mono" placeholder="kiro-cli  (flags allowed, e.g. kiro-cli --v3)" /></label>
+            <label class="block text-xs text-zinc-400">Model (optional)<input id="aiModel" class="tb-input w-full mt-1 font-mono" placeholder="default" /></label>
+          </div>
+          <div class="rounded-lg border border-zinc-800 p-3 text-xs text-zinc-400 space-y-1.5">
+            <div class="text-zinc-300">How it is sandboxed</div>
+            <p>Each message runs <code>kiro-cli chat --no-interactive --agent sqlmcp</code>. The <code>sqlmcp</code> agent is generated by this app with <code>"tools": ["@sqlmcp"]</code>, so the model can only call this app's MCP tools (list tables, describe, run queries, history, migrations). No shell, file or web access. Write statements still require a writable connection.</p>
+            <div class="flex items-center gap-2 pt-1">
+              <button type="button" id="aiWriteAgent" class="tb-btn">Rewrite agent file</button>
+              <span id="aiAgentPath" class="font-mono text-zinc-500 truncate"></span>
+            </div>
           </div>
         </div>
       </div>

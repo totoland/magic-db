@@ -40,9 +40,18 @@ const (
 	KeyModel    = "chat.kiroModel"
 	KeyEnabled  = "chat.enabled"
 	KeyAgentDir = "chat.agentDir"
-	// KeyTransport selects how the assistant reaches the model: "cli" (spawn kiro-cli,
-	// the default) or "direct" (HTTPS to the Kiro backend, far faster, personal use only).
+	// KeyTransport selects how the assistant reaches the model: "cli" (spawn kiro-cli, the
+	// default), "direct" (HTTPS to the Kiro backend, far faster, personal use only),
+	// "openai" or "anthropic" (any endpoint speaking those APIs).
 	KeyTransport = "chat.transport"
+	// Provider settings. Base URL and model are overridable so the same transport reaches a
+	// vendor, a gateway (Azure, OpenRouter, LiteLLM) or a local server (Ollama, vLLM).
+	KeyOpenAIBaseURL    = "chat.openaiBaseUrl"
+	KeyOpenAIKey        = "chat.openaiApiKey"
+	KeyOpenAIModel      = "chat.openaiModel"
+	KeyAnthropicBaseURL = "chat.anthropicBaseUrl"
+	KeyAnthropicKey     = "chat.anthropicApiKey"
+	KeyAnthropicModel   = "chat.anthropicModel"
 )
 
 // Config is everything needed to spawn one chat turn.
@@ -56,12 +65,16 @@ type Config struct {
 	MCPArgs    []string
 	// WorkDir is the cwd for kiro-cli; sessions are scoped per directory, so keep it stable.
 	WorkDir string
-	// Transport is "cli" (default) or "direct".
+	// Transport is "cli" (default), "direct", "openai" or "anthropic".
 	Transport string
+	// Endpoints for the "openai" and "anthropic" transports; unset fields fall back to the
+	// vendor defaults in llm.go.
+	OpenAI    Provider
+	Anthropic Provider
 }
 
-// UseDirect reports whether the direct HTTPS transport is selected.
-func (c Config) UseDirect() bool { return strings.EqualFold(strings.TrimSpace(c.Transport), "direct") }
+// UseDirect reports whether the direct HTTPS transport to the Kiro backend is selected.
+func (c Config) UseDirect() bool { return c.transport() == TransportDirect }
 
 // command splits the Binary setting into executable + leading arguments, so a value like
 // "kiro-cli --v3" or "/opt/kiro/kiro-cli --agent-engine v3" works. Quotes are honoured.

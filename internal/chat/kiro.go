@@ -28,7 +28,6 @@ import (
 
 	"github.com/mark3labs/mcp-go/client"
 	"github.com/mark3labs/mcp-go/mcp"
-	"github.com/mark3labs/mcp-go/server"
 )
 
 const (
@@ -468,39 +467,15 @@ type toolCall struct {
 	Done  bool
 }
 
-// DirectTurn runs one assistant turn against the Kiro backend, executing this app's MCP
+// directTurn runs one assistant turn against the Kiro backend, executing this app's MCP
 // tools in-process until the model stops asking for them.
-func DirectTurn(ctx context.Context, c Config, mcpServer *server.MCPServer, history []map[string]any, prompt string, emit func(Event)) ([]map[string]any, error) {
-	cli, err := client.NewInProcessClient(mcpServer)
-	if err != nil {
-		return history, fmt.Errorf("in-process MCP client: %w", err)
-	}
-	defer cli.Close()
-	if err := cli.Start(ctx); err != nil {
-		return history, err
-	}
-	var initReq mcp.InitializeRequest
-	initReq.Params.ProtocolVersion = mcp.LATEST_PROTOCOL_VERSION
-	initReq.Params.ClientInfo = mcp.Implementation{Name: "sqlmcp-chat", Version: "1.0.0"}
-	if _, err := cli.Initialize(ctx, initReq); err != nil {
-		return history, err
-	}
-	listed, err := cli.ListTools(ctx, mcp.ListToolsRequest{})
-	if err != nil {
-		return history, err
-	}
-	specs := make([]qToolSpec, 0, len(listed.Tools))
-	for _, t := range listed.Tools {
+func directTurn(ctx context.Context, c Config, ts *toolSet, history []map[string]any, prompt string, emit func(Event)) ([]map[string]any, error) {
+	specs := make([]qToolSpec, 0, len(ts.tools))
+	for _, t := range ts.tools {
 		var s qToolSpec
 		s.ToolSpecification.Name = t.Name
 		s.ToolSpecification.Description = t.Description
-		schema, _ := json.Marshal(t.InputSchema)
-		var m map[string]any
-		_ = json.Unmarshal(schema, &m)
-		if m == nil {
-			m = map[string]any{"type": "object"}
-		}
-		s.ToolSpecification.InputSchema = map[string]any{"json": m}
+		s.ToolSpecification.InputSchema = map[string]any{"json": schemaOf(t)}
 		specs = append(specs, s)
 	}
 
@@ -557,17 +532,13 @@ func DirectTurn(ctx context.Context, c Config, mcpServer *server.MCPServer, hist
 		}
 
 		pendingResults = pendingResults[:0]
-		for _, tc := range calls {
-			args := parseToolInput(tc.Input.String())
-			emit(Event{Type: "tool_call", ToolID: tc.ID, Title: tc.Name, Status: "in_progress", Input: args})
-			out, status := callMCPTool(ctx, cli, tc.Name, args)
-			emit(Event{Type: "tool_result", ToolID: tc.ID, Title: tc.Name, Status: status, Output: out})
+		ts.run(ctx, calls, emit, func(tc *toolCall, out, status string) {
 			pendingResults = append(pendingResults, qToolResult{
 				ToolUseID: tc.ID,
 				Content:   []map[string]string{{"text": nonEmpty(out)}},
 				Status:    status,
 			})
-		}
+		})
 		content = " " // the next turn carries only tool results; Q rejects empty content
 	}
 	emit(Event{Type: "log", Text: fmt.Sprintf("stopped after %d tool rounds", maxToolRounds)})
